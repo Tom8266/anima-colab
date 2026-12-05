@@ -45,6 +45,10 @@ class ColabSessionStore(context: Context) {
             .ifBlank { ColabAccelerator.T4.id }
         set(v) = sp.edit().putString("accelerator", v).apply()
 
+    var modelIds: Set<String>
+        get() = sp.getStringSet("model_ids", setOf("base"))?.toSet().orEmpty().ifEmpty { setOf("base") }
+        set(value) = sp.edit().putStringSet("model_ids", value.toSet()).apply()
+
     val hasSession: Boolean get() = endpoint.isNotBlank()
 
     val hasPair: Boolean get() = pairUrl.isNotBlank() && pairToken.isNotBlank()
@@ -52,9 +56,13 @@ class ColabSessionStore(context: Context) {
     fun existingPair(): Pairing.Pair? =
         if (hasPair) Pairing.Pair(pairUrl, pairToken) else null
 
-    /** 清空一次会话状态，但保留用户选中的加速卡（下次启动沿用）。 */
+    /** 清空会话状态，保留下次启动使用的加速卡和模型选择。 */
     fun clear() {
         val selected = accelerator
-        sp.edit().clear().putString("accelerator", selected).apply()
+        val models = modelIds
+        sp.edit().clear()
+            .putString("accelerator", selected)
+            .putStringSet("model_ids", models)
+            .apply()
     }
 }

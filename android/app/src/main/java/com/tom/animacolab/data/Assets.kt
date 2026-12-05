@@ -4,10 +4,17 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 读取 App 内置 assets 数据（models.json / tags.json / templates.json），缺失时用内置兜底 */
+private data class ModelLoadResult(
+    val items: List<ModelPreset>,
+    val error: String? = null,
+)
+
+/** 读取 App 内置 assets 数据；模型目录由服务端权威源生成，不维护第二份兜底。 */
 class Assets(private val context: Context) {
 
-    val presets: List<ModelPreset> by lazy { loadModels() }
+    private val models: ModelLoadResult by lazy { loadModels() }
+    val presets: List<ModelPreset> get() = models.items
+    val modelError: String? get() = models.error
     val tagCategories: List<TagCategory> by lazy { loadTags() }
     val negativePresets: List<NegativePreset> by lazy { loadNegatives() }
     val snippets: List<Snippet> by lazy { loadSnippets() }
@@ -18,6 +25,8 @@ class Assets(private val context: Context) {
         return t.copy(
             steps = t.steps ?: model?.steps,
             cfg = t.cfg ?: model?.cfg,
+            sampler = t.sampler ?: model?.sampler,
+            scheduler = t.scheduler ?: model?.scheduler,
             width = t.width ?: (model?.sizes?.firstOrNull()?.first),
             height = t.height ?: (model?.sizes?.firstOrNull()?.second),
         )
@@ -29,39 +38,11 @@ class Assets(private val context: Context) {
         context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
     }.getOrNull()
 
-    private fun loadModels(): List<ModelPreset> {
+    private fun loadModels(): ModelLoadResult {
         val raw = read("models.json")
-        if (raw != null) {
-            runCatching {
-                val arr = JSONObject(raw).optJSONArray("models") ?: JSONArray()
-                (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parsePreset(it) } }
-            }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
-        }
-        return FALLBACK_MODELS
-    }
-
-    private fun parsePreset(o: JSONObject): ModelPreset {
-        val sizes = mutableListOf<Pair<Int, Int>>()
-        o.optJSONArray("sizes")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val s = arr.optJSONArray(i) ?: continue
-                if (s.length() >= 2) sizes.add(s.optInt(0, 0) to s.optInt(1, 0))
-            }
-        }
-        return ModelPreset(
-            id = o.optString("id"),
-            match = o.optJSONArray("match")?.let { arr -> (0 until arr.length()).map { arr.optString(it) } } ?: emptyList(),
-            display = o.optString("display", o.optString("id")),
-            desc = o.optString("desc", ""),
-            steps = o.optInt("steps", 30),
-            cfg = o.optDouble("cfg", 4.5),
-            sampler = o.optString("sampler", "er_sde"),
-            scheduler = o.optString("scheduler", "simple"),
-            qualityPositive = o.optString("qualityPositive", ""),
-            negativePreset = o.optString("negativePreset", "generic"),
-            sizes = sizes.ifEmpty { listOf(1024 to 1024) },
-            recommended = o.optBoolean("recommended", false),
-        )
+            ?: return ModelLoadResult(emptyList(), "内置模型目录缺失，请重新安装完整应用")
+        return runCatching { ModelLoadResult(ModelCatalogParser.parse(raw)) }
+            .getOrElse { ModelLoadResult(emptyList(), "模型目录损坏：${it.message ?: "无法解析"}") }
     }
 
     private fun loadTags(): List<TagCategory> {
@@ -124,10 +105,13 @@ class Assets(private val context: Context) {
             id = o.optString("id"),
             name = o.optString("name"),
             model = o.optString("model").ifBlank { null },
+            artifact = o.optString("artifact").ifBlank { null },
             prompt = o.optString("prompt"),
             negative = o.optString("negative"),
             steps = o.optInt("steps", 0).takeIf { it > 0 },
             cfg = o.optDouble("cfg", 0.0).takeIf { it > 0.0 },
+            sampler = o.optString("sampler").ifBlank { null },
+            scheduler = o.optString("scheduler").ifBlank { null },
             width = if (size != null && size.length() >= 2) size.optInt(0) else null,
             height = if (size != null && size.length() >= 2) size.optInt(1) else null,
             note = o.optString("note").ifBlank { null },
@@ -138,23 +122,6 @@ class Assets(private val context: Context) {
     fun negativePreset(id: String?): NegativePreset? = negativePresets.firstOrNull { it.id == id }
 
     companion object {
-        private val FALLBACK_MODELS = listOf(
-            ModelPreset(
-                id = "base", match = listOf("anima-base-v1.0"), display = "Anima Base v1.0",
-                desc = "未精修底座：30-50 步 / CFG 4-5，需要质量标签",
-                steps = 30, cfg = 4.5, sampler = "er_sde", scheduler = "simple",
-                qualityPositive = "masterpiece, best quality", negativePreset = "base",
-                sizes = listOf(1024 to 1024, 832 to 1216, 1216 to 832, 1080 to 2400), recommended = true,
-            ),
-            ModelPreset(
-                id = "generic", match = emptyList(), display = "通用 / 未知模型",
-                desc = "未识别模型，用保守参数",
-                steps = 30, cfg = 4.5, sampler = "er_sde", scheduler = "simple",
-                qualityPositive = "", negativePreset = "generic",
-                sizes = listOf(1024 to 1024, 832 to 1216, 1216 to 832),
-            ),
-        )
-
         private val FALLBACK_TAGS = listOf(
             TagCategory("hair", "头发", listOf(
                 Tag("long hair", "长发"), Tag("short hair", "短发"), Tag("twintails", "双马尾"),

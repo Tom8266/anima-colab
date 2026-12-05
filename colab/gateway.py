@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Anima Gateway: token-auth reverse proxy for ComfyUI (contract v1).
+"""Anima Gateway: token-auth reverse proxy for ComfyUI (contract v2).
 
 Exposes only the endpoints the Android App needs, on 127.0.0.1:8081.
 Public traffic arrives through a Cloudflare quick tunnel:
@@ -36,6 +36,7 @@ HEALTH_PATH = "/anima/v1/health"
 # name -> model sub directory, used to report accurate file sizes
 SIZE_DIRS = {
     "diffusion_models": "diffusion_models",
+    "checkpoints": "checkpoints",
     "text_encoders": "text_encoders",
     "vae": "vae",
     "loras": "loras",
@@ -147,10 +148,17 @@ def _comfy_error(resp):
         return _err(502, "comfy_unreachable")
 
 
-def _history_params(prompt_nodes):
-    """Extract generation params from the fixed contract v1 node graph."""
+def _history_params(prompt_nodes, extra_data=None):
+    """Extract generation params by node types and links, with optional App metadata."""
     params = {
         "model": "",
+        "profileId": "",
+        "workflowId": "",
+        "artifact": "",
+        "textEncoder": "",
+        "vae": "",
+        "lora": None,
+        "loraStrength": 1.0,
         "positive": "",
         "negative": "",
         "seed": None,
@@ -162,25 +170,97 @@ def _history_params(prompt_nodes):
         "height": None,
         "batch": None,
     }
-    if not isinstance(prompt_nodes, dict):
-        return params
-    try:
-        unet = prompt_nodes.get("5", {}).get("inputs", {})
-        params["model"] = unet.get("unet_name", "") or ""
-        params["positive"] = prompt_nodes.get("3", {}).get("inputs", {}).get("text", "") or ""
-        params["negative"] = prompt_nodes.get("4", {}).get("inputs", {}).get("text", "") or ""
-        ks = prompt_nodes.get("7", {}).get("inputs", {})
+    if isinstance(prompt_nodes, dict):
+        nodes = {
+            str(node_id): node for node_id, node in prompt_nodes.items()
+            if isinstance(node, dict) and isinstance(node.get("inputs"), dict)
+        }
+
+        def linked_node(reference):
+            if isinstance(reference, (list, tuple)) and reference:
+                return nodes.get(str(reference[0]))
+            return None
+
+        def first_node(class_types):
+            return next((node for node in nodes.values()
+                         if node.get("class_type") in class_types), None)
+
+        sampler_node = first_node(("KSampler", "KSamplerAdvanced"))
+        ks = sampler_node.get("inputs", {}) if sampler_node else {}
         params["seed"] = ks.get("seed")
         params["steps"] = ks.get("steps")
         params["cfg"] = ks.get("cfg")
         params["sampler"] = ks.get("sampler_name", "") or ""
         params["scheduler"] = ks.get("scheduler", "") or ""
-        latent = prompt_nodes.get("6", {}).get("inputs", {})
+
+        for key, target in (("positive", "positive"), ("negative", "negative")):
+            encoder = linked_node(ks.get(key))
+            if encoder is None or encoder.get("class_type") != "CLIPTextEncode":
+                encoder = first_node(("CLIPTextEncode",))
+                if target == "negative" and encoder is not None:
+                    encoders = [node for node in nodes.values()
+                                if node.get("class_type") == "CLIPTextEncode"]
+                    if len(encoders) > 1:
+                        encoder = encoders[1]
+            if encoder:
+                params[target] = encoder.get("inputs", {}).get("text", "") or ""
+
+        latent_node = linked_node(ks.get("latent_image"))
+        if latent_node is None:
+            latent_node = first_node(("EmptyLatentImage", "EmptySD3LatentImage"))
+        latent = latent_node.get("inputs", {}) if latent_node else {}
         params["width"] = latent.get("width")
         params["height"] = latent.get("height")
-        params["batch"] = latent.get("batch_size")
-    except (AttributeError, TypeError):
-        pass
+        params["batch"] = latent.get("batch_size", latent.get("batch"))
+
+        seen = set()
+        model_ref = ks.get("model")
+        while model_ref is not None:
+            model_node = linked_node(model_ref)
+            if model_node is None:
+                break
+            node_id = str(model_ref[0])
+            if node_id in seen:
+                break
+            seen.add(node_id)
+            inputs = model_node.get("inputs", {})
+            class_type = model_node.get("class_type")
+            if class_type in ("LoraLoaderModelOnly", "LoraLoader"):
+                if params["lora"] is None:
+                    params["lora"] = inputs.get("lora_name") or None
+                    params["loraStrength"] = inputs.get("strength_model", 1.0)
+                model_ref = inputs.get("model")
+                continue
+            if class_type == "UNETLoader":
+                params["model"] = inputs.get("unet_name", "") or ""
+            elif class_type in ("CheckpointLoaderSimple", "CheckpointLoader"):
+                params["model"] = inputs.get("ckpt_name", "") or ""
+            break
+
+        positive_node = linked_node(ks.get("positive"))
+        clip_node = linked_node(positive_node.get("inputs", {}).get("clip")) if positive_node else None
+        if clip_node is None:
+            clip_node = first_node(("CLIPLoader",))
+        if clip_node:
+            clip_inputs = clip_node.get("inputs", {})
+            params["textEncoder"] = clip_inputs.get("clip_name", clip_inputs.get("clip_name1", "")) or ""
+
+        decoder = first_node(("VAEDecode",))
+        vae_node = linked_node(decoder.get("inputs", {}).get("vae")) if decoder else None
+        if vae_node is None:
+            vae_node = first_node(("VAELoader",))
+        if vae_node:
+            params["vae"] = vae_node.get("inputs", {}).get("vae_name", "") or ""
+
+    metadata = extra_data.get("anima") if isinstance(extra_data, dict) else None
+    if isinstance(metadata, dict):
+        for key in ("profileId", "workflowId", "artifact", "textEncoder", "vae", "loraStrength"):
+            if key in metadata and metadata[key] is not None:
+                params[key] = metadata[key]
+        if "lora" in metadata:
+            params["lora"] = metadata.get("lora") or None
+        if metadata.get("artifact"):
+            params["model"] = metadata["artifact"]
     return params
 
 
@@ -210,10 +290,13 @@ def _history_item(prompt_id, record):
         return None
 
     prompt_nodes = {}
+    extra_data = {}
     prompt_meta = record.get("prompt")
     if isinstance(prompt_meta, list) and len(prompt_meta) >= 3:
         if isinstance(prompt_meta[2], dict):
             prompt_nodes = prompt_meta[2]
+        if len(prompt_meta) >= 4 and isinstance(prompt_meta[3], dict):
+            extra_data = prompt_meta[3]
 
     created = 0
     status = record.get("status") or {}
@@ -239,7 +322,7 @@ def _history_item(prompt_id, record):
         "status": state,
         "images": images,
         "created": created,
-        "params": _history_params(prompt_nodes),
+        "params": _history_params(prompt_nodes, extra_data),
     }
 
 
@@ -316,6 +399,7 @@ async def handle_info(request):
         return _err(502, "comfy_unreachable")
 
     unets = _collect(info, ["UNETLoader"], "unet_name")
+    checkpoints = _collect(info, ["CheckpointLoaderSimple", "CheckpointLoader"], "ckpt_name")
     loras = _collect(info, ["LoraLoaderModelOnly", "LoraLoader"], "lora_name")
     vaes = _collect(info, ["VAELoader"], "vae_name")
     text_encoders = _collect(info, ["CLIPLoader"], "clip_name")
@@ -339,6 +423,7 @@ async def handle_info(request):
         {
             "ok": True,
             "unets": [{"name": n, "size_gb": _size_gb("diffusion_models", n)} for n in unets],
+            "checkpoints": [{"name": n, "size_gb": _size_gb("checkpoints", n)} for n in checkpoints],
             "loras": [{"name": n, "size_gb": _size_gb("loras", n)} for n in loras],
             "vaes": [{"name": n} for n in vaes],
             "text_encoders": [{"name": n} for n in text_encoders],

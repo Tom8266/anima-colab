@@ -162,7 +162,7 @@ private fun heroState(state: UiState): HeroState {
             HeroState("准备中", StatusTone.Warning, "正在准备 Colab 会话…")
 
         is ColabSessionManager.State.Deploying ->
-            HeroState("部署中", StatusTone.Warning, session.stage.ifBlank { "正在部署 ComfyUI + Anima…" })
+            HeroState("部署中", StatusTone.Warning, session.stage.ifBlank { "正在部署 ComfyUI + 所选模型…" })
 
         is ColabSessionManager.State.Ready ->
             HeroState(
@@ -247,6 +247,42 @@ private fun AcceleratorCard(
 }
 
 @Composable
+private fun DeploymentModelCard(vm: AppViewModel, state: UiState) {
+    val models = state.presets.filter {
+        it.downloadable && state.colabAccelerator.id in it.accelerators
+    }
+    ExpressiveCard {
+        Text(
+            "启动时安装的模型",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            "只下载选中的权重及其依赖；其他已注册模型可手工安装到 ComfyUI",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(Spacing.sm))
+        models.forEach { model ->
+            val size = model.artifacts.sumOf { it.minBytes } / 1024.0 / 1024.0 / 1024.0
+            SettingSwitchRow(
+                title = model.display,
+                description = "%s · 约 %.1f GB".format(model.modelFile.ifBlank { "模型及依赖" }, size),
+                checked = model.id in state.deployModelIds,
+                onCheckedChange = { enabled -> vm.setDeployModel(model.id, enabled) },
+            )
+        }
+        if (models.isEmpty()) {
+            Text(
+                state.modelCatalogError ?: "当前设备没有可自动部署的模型",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
+@Composable
 private fun ColabSection(vm: AppViewModel, state: UiState) {
     var showAllLogs by rememberSaveable { mutableStateOf(false) }
     var confirmStop by rememberSaveable { mutableStateOf(false) }
@@ -262,6 +298,8 @@ private fun ColabSection(vm: AppViewModel, state: UiState) {
         state.session is ColabSessionManager.State.Failed
     ) {
         AcceleratorCard(state.colabAccelerator, onSelect = vm::setColabAccelerator)
+        Spacer(Modifier.height(Spacing.md))
+        DeploymentModelCard(vm, state)
         Spacer(Modifier.height(Spacing.md))
     }
     ExpressiveCard(shape = AnimaShape.hero, containerColor = container, contentColor = onContainer) {
@@ -1082,7 +1120,8 @@ private fun AboutSection() {
         )
         Spacer(Modifier.height(Spacing.xs))
         Text(
-            "Anima 2B（Cosmos-Predict2 架构）+ Qwen3-0.6B 文本编码器 + Qwen-Image VAE。" +
+            "默认部署 Anima 2B + Qwen3-0.6B 文本编码器 + Qwen-Image VAE；" +
+                "模型目录会声明其他权重的依赖与工作流，实际可选模型以服务器已安装内容为准。" +
                 "T4 用 fp16，TPU v5e1 用 bf16（需给 ComfyUI 打设备补丁）。" +
                 "一键模式的 Colab 协议（OAuth / assignments / Jupyter kernel）移植自 Google 开源的 google-colab-cli。",
             style = MaterialTheme.typography.bodySmall,

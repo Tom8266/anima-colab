@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tom.animacolab.data.ApiException
 import com.tom.animacolab.data.Assets
+import com.tom.animacolab.data.AvailableModel
 import com.tom.animacolab.data.ComfyClient
 import com.tom.animacolab.data.Config
 import com.tom.animacolab.data.ConfigStore
@@ -18,6 +19,9 @@ import com.tom.animacolab.data.JobState
 import com.tom.animacolab.data.LocalImageStore
 import com.tom.animacolab.data.MediaSaver
 import com.tom.animacolab.data.ModelPreset
+import com.tom.animacolab.data.ModelResolution
+import com.tom.animacolab.data.ModelResolver
+import com.tom.animacolab.data.ModelSelection
 import com.tom.animacolab.data.NegativePreset
 import com.tom.animacolab.data.Pairing
 import com.tom.animacolab.data.PromptBuilder
@@ -28,6 +32,7 @@ import com.tom.animacolab.data.Snippet
 import com.tom.animacolab.data.Tag
 import com.tom.animacolab.data.TagCategory
 import com.tom.animacolab.data.ThemeMode
+import com.tom.animacolab.data.WorkflowRegistry
 import com.tom.animacolab.colab.ColabAccelerator
 import com.tom.animacolab.colab.ColabSessionManager
 import com.tom.animacolab.colab.ColabSessionStore
@@ -51,6 +56,7 @@ data class UiState(
     val info: ServerInfo? = null,
     val form: FormState = FormState(),
     val presets: List<ModelPreset> = emptyList(),
+    val modelCatalogError: String? = null,
     val tagCategories: List<TagCategory> = emptyList(),
     val snippets: List<Snippet> = emptyList(),
     val templates: List<PromptTemplate> = emptyList(),
@@ -68,6 +74,7 @@ data class UiState(
     val session: ColabSessionManager.State = ColabSessionManager.State.Off,
     val deployLogs: List<String> = emptyList(),
     val colabAccelerator: ColabAccelerator = ColabAccelerator.T4,
+    val deployModelIds: Set<String> = setOf("base"),
     val googleLoggedIn: Boolean = false,
     val authUrlToOpen: String? = null,
     val autoDownload: Boolean = true,
@@ -75,25 +82,12 @@ data class UiState(
     val themeMode: ThemeMode = ThemeMode.System,
     val dynamicColor: Boolean = false,
 ) {
-    val availableModels: List<Pair<ModelPreset, String>> get() = buildAvailable(info, presets)
+    val availableModels: List<AvailableModel> get() = buildAvailable(info, presets)
     val currentPreset: ModelPreset? get() = presets.firstOrNull { it.id == form.modelId }
 
     companion object {
-        fun buildAvailable(info: ServerInfo?, presets: List<ModelPreset>): List<Pair<ModelPreset, String>> {
-            if (info == null) return emptyList()
-            val out = mutableListOf<Pair<ModelPreset, String>>()
-            val used = mutableSetOf<String>()
-            for (unet in info.unets) {
-                val preset = presets.firstOrNull { it.id != "generic" && it.matches(unet) }
-                if (preset != null && used.add(preset.id)) out.add(preset to unet)
-            }
-            if (out.isEmpty()) {
-                val generic = presets.firstOrNull { it.id == "generic" }
-                val unet = info.unets.firstOrNull() ?: info.defaultUnet ?: ""
-                if (generic != null && unet.isNotBlank()) out.add(generic to unet)
-            }
-            return out
-        }
+        fun buildAvailable(info: ServerInfo?, presets: List<ModelPreset>): List<AvailableModel> =
+            ModelResolver.available(info, presets)
     }
 }
 
@@ -117,6 +111,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var jobPid: String? = null
     private var jobStartedAt: Long = 0L
     private var jobCompleted = false
+    private var activeGraph: JSONObject? = null
 
     init {
         val config = Config(store.baseUrl, store.token)
@@ -126,6 +121,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 config = config,
                 form = form,
                 presets = assets.presets,
+                modelCatalogError = assets.modelError,
                 tagCategories = assets.tagCategories,
                 snippets = assets.snippets,
                 negativePresets = assets.negativePresets,
@@ -135,6 +131,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 themeMode = store.themeMode,
                 dynamicColor = store.dynamicColor,
                 colabAccelerator = ColabAccelerator.fromId(colabSessionStore.accelerator),
+                deployModelIds = colabSessionStore.modelIds,
                 connection = if (config.configured) ConnectionState.Checking else ConnectionState.NotConfigured,
             )
         }
@@ -191,18 +188,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val info = runCatching { client.info(config.baseUrl, config.token) }.getOrNull()
                 _state.update { s ->
                     val available = UiState.buildAvailable(info, s.presets)
-                    val modelId = available.firstOrNull { it.first.id == s.form.modelId }?.first?.id
-                        ?: available.firstOrNull { it.first.recommended }?.first?.id
-                        ?: available.firstOrNull()?.first?.id
-                        ?: s.form.modelId
-                    val presetChanged = modelId != s.form.modelId
+                    val selected = if (s.form.modelArtifact.isBlank()) {
+                        available.firstOrNull {
+                            it.preset.id == s.form.modelId && it.preset.modelFile == it.artifactName
+                        } ?: available.firstOrNull { it.preset.id == s.form.modelId }
+                    } else {
+                        available.firstOrNull {
+                            it.preset.id == s.form.modelId && it.artifactName == s.form.modelArtifact
+                        }
+                    }
+                    val migratedForm = if (s.form.modelArtifact.isBlank() && selected != null) {
+                        s.form.copy(modelArtifact = selected.artifactName)
+                    } else {
+                        s.form
+                    }
                     s.copy(
                         connection = ConnectionState.Ready(health, info),
                         info = info,
                         serverQueue = QueueStatus(health.running, health.pending),
-                        form = if (presetChanged) applyPresetToForm(s.form, s.presets.firstOrNull { it.id == modelId }) else s.form,
+                        form = migratedForm,
                     )
                 }
+                store.saveForm(_state.value.form)
                 if (colabSessionStore.hasPair && colabSessionStore.pairUrl == config.baseUrl) {
                     colabSession.resumeIfSessionExists()
                 }
@@ -329,9 +336,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message("先停止当前 Colab 会话，再切换运行设备")
             return
         }
+        val compatibleModels = _state.value.deployModelIds.filter { id ->
+            _state.value.presets.firstOrNull { it.id == id }?.accelerators?.contains(accelerator.id) == true
+        }.toSet().ifEmpty { setOf("base") }
         colabSessionStore.accelerator = accelerator.id
-        _state.update { it.copy(colabAccelerator = accelerator) }
+        colabSessionStore.modelIds = compatibleModels
+        _state.update { it.copy(colabAccelerator = accelerator, deployModelIds = compatibleModels) }
         message(if (accelerator.isTpu) "已选 TPU v5e1：首次部署会打 TPU 补丁，首图需编译" else "已切回 T4 GPU")
+    }
+
+    fun setDeployModel(modelId: String, enabled: Boolean) {
+        val selected = _state.value.deployModelIds.toMutableSet().apply {
+            if (enabled) add(modelId) else remove(modelId)
+        }
+        if (selected.isEmpty()) {
+            message("至少选择一个启动时安装的模型")
+            return
+        }
+        colabSessionStore.modelIds = selected
+        _state.update { it.copy(deployModelIds = selected) }
+        if (_state.value.session is ColabSessionManager.State.Ready) {
+            message("模型选择已保存，重启 Colab 后生效")
+        }
     }
 
     fun startColabSession() {
@@ -339,6 +365,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message("先登录 Google 账号")
             return
         }
+        val accelerator = _state.value.colabAccelerator
+        val invalid = _state.value.deployModelIds.filter { id ->
+            val preset = _state.value.presets.firstOrNull { it.id == id }
+            preset?.downloadable != true || accelerator.id !in preset.accelerators
+        }
+        if (_state.value.deployModelIds.isEmpty() || invalid.isNotEmpty()) {
+            message("所选模型缺少下载配置或不兼容当前设备，请重新选择")
+            return
+        }
+        colabSessionStore.modelIds = _state.value.deployModelIds
         colabSession.forgetFailure()
         colabSession.start()
         message("正在启动 Colab ${_state.value.colabAccelerator.label}…")
@@ -393,27 +429,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoNegative(v: Boolean) = updateForm { it.copy(autoNegative = v) }
     fun setLora(name: String?, strength: Float = 1.0f) = updateForm { it.copy(lora = name, loraStrength = strength) }
 
-    fun setModel(presetId: String) {
-        val preset = _state.value.presets.firstOrNull { it.id == presetId }
-        updateForm { applyPresetToForm(it, preset) }
+    fun setModel(selectionKey: String) {
+        val selected = _state.value.availableModels.firstOrNull { it.selection.key == selectionKey } ?: return
+        updateForm { applyPresetToForm(it, selected.preset, selected.artifactName) }
     }
 
-    private fun applyPresetToForm(form: FormState, preset: ModelPreset?): FormState {
+    private fun applyPresetToForm(
+        form: FormState,
+        preset: ModelPreset?,
+        artifactName: String = form.modelArtifact,
+    ): FormState {
         if (preset == null) return form
         val size = preset.sizes.firstOrNull()
         return form.copy(
             modelId = preset.id,
+            modelArtifact = artifactName,
+            textEncoder = "",
+            vae = "",
             steps = preset.steps,
             cfg = preset.cfg,
             sampler = preset.sampler,
             scheduler = preset.scheduler,
             width = size?.first ?: form.width,
             height = size?.second ?: form.height,
-            autoQuality = when {
-                preset.id == "aesthetic" || preset.id == "kirazuri" -> false
-                preset.id == "turbo" -> false
-                else -> true
-            },
+            autoQuality = preset.autoQuality,
+            autoNegative = preset.autoNegative,
+            lora = if (preset.capabilities.modelOnlyLora) form.lora else null,
         )
     }
 
@@ -437,12 +478,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun applyTemplate(template: PromptTemplate) {
         val t = assets.buildTemplate(template)
         val modelId = t.model?.let { id -> _state.value.presets.firstOrNull { it.id == id }?.id }
-        val availableIds = _state.value.availableModels.map { it.first.id }
+        val available = _state.value.availableModels
+        val selected = available.firstOrNull {
+            it.preset.id == modelId && (t.artifact.isNullOrBlank() || it.artifactName == t.artifact)
+        }
         val targetModel = when {
             modelId == null -> null
-            availableIds.isEmpty() -> modelId
-            modelId in availableIds -> modelId
-            else -> null
+            available.isEmpty() -> modelId
+            else -> selected?.preset?.id
         }
         updateForm { f ->
             f.copy(
@@ -450,9 +493,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 negative = t.negative.ifBlank { f.negative },
                 steps = t.steps ?: f.steps,
                 cfg = t.cfg ?: f.cfg,
+                sampler = t.sampler ?: f.sampler,
+                scheduler = t.scheduler ?: f.scheduler,
                 width = t.width ?: f.width,
                 height = t.height ?: f.height,
                 modelId = targetModel ?: f.modelId,
+                modelArtifact = when {
+                    selected != null -> selected.artifactName
+                    targetModel != null && available.isEmpty() -> t.artifact.orEmpty()
+                    else -> f.modelArtifact
+                },
+                textEncoder = if (targetModel != null) "" else f.textEncoder,
+                vae = if (targetModel != null) "" else f.vae,
                 autoQuality = false,
                 autoNegative = t.negative.isNotBlank(),
             )
@@ -466,10 +518,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             id = "user_${System.currentTimeMillis()}",
             name = name.ifBlank { "我的模板" },
             model = f.modelId,
+            artifact = f.modelArtifact,
             prompt = f.positive,
             negative = f.negative,
             steps = f.steps,
             cfg = f.cfg,
+            sampler = f.sampler,
+            scheduler = f.scheduler,
             width = f.width,
             height = f.height,
             user = true,
@@ -498,39 +553,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message("还有任务在跑")
             return
         }
-        val preset = s.currentPreset
-        val info = s.info
-        val available = s.availableModels
-        val unet = available.firstOrNull { it.first.id == s.form.modelId }?.second
-            ?: available.firstOrNull()?.second
-            ?: info?.defaultUnet
-        if (unet.isNullOrBlank()) {
-            message("服务器上没有可用模型，先运行 Colab 笔记本部署 base 模型")
-            return
+        val resolution = ModelResolver.resolve(
+            ModelSelection(s.form.modelId, s.form.modelArtifact),
+            s.info,
+            s.presets,
+            s.form.textEncoder,
+            s.form.vae,
+        )
+        val resolved = when (resolution) {
+            is ModelResolution.Ready -> resolution.model
+            is ModelResolution.Error -> {
+                message(resolution.message)
+                return
+            }
         }
-        val vae = info?.defaultVae ?: info?.vaes?.firstOrNull() ?: ""
-        val textEncoder = info?.defaultTextEncoder ?: info?.textEncoders?.firstOrNull() ?: ""
-        if (vae.isBlank() || textEncoder.isBlank()) {
-            message("服务器缺少 VAE 或文本编码器")
-            return
-        }
+        val preset = resolved.preset
 
         val positive = PromptBuilder.composePositive(s.form.positive, preset, s.form.autoQuality)
         if (positive.isBlank()) {
             message("先写点提示词")
             return
         }
-        val negative = if (s.form.autoNegative) {
-            assets.negativePreset(preset?.negativePreset)?.text.orEmpty()
-        } else {
-            s.form.negative
+        val negative = when {
+            !preset.capabilities.negativePrompt -> ""
+            s.form.autoNegative -> assets.negativePreset(preset.negativePreset)?.text.orEmpty()
+            else -> s.form.negative
         }
         val fixedSeed = if (s.form.seedLocked) PromptBuilder.seedFromText(s.form.seedText) else null
         val seed = fixedSeed ?: PromptBuilder.randomSeed()
         val form = s.form.copy(seedText = seed.toString())
 
         val params = GenParams(
-            unet = unet,
             positive = positive,
             negative = negative,
             steps = form.steps,
@@ -543,8 +596,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             seed = seed,
             lora = form.lora,
             loraStrength = form.loraStrength,
-            textEncoder = textEncoder,
-            vae = vae,
+            denoise = preset.denoise,
         )
 
         _state.update { it.copy(form = form, job = JobState.Submitting(System.currentTimeMillis())) }
@@ -552,7 +604,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         viewModelScope.launch {
             try {
-                val pid = client.submit(config.baseUrl, config.token, PromptBuilder.buildGraph(params), store.clientId)
+                val graph = WorkflowRegistry.build(resolved, params)
+                activeGraph = graph
+                val pid = client.submit(
+                    config.baseUrl,
+                    config.token,
+                    graph,
+                    store.clientId,
+                    resolved,
+                    form.lora,
+                    form.loraStrength,
+                )
                 jobPid = pid
                 jobStartedAt = System.currentTimeMillis()
                 jobCompleted = false
@@ -776,10 +838,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun reuseParams(item: HistoryItem) {
         val p = item.params ?: return
-        val preset = _state.value.presets.firstOrNull { p.model.isNotBlank() && it.id != "generic" && it.matches(p.model) }
+        val artifact = p.artifact.ifBlank { p.model }
+        val state = _state.value
+        val preset = state.presets.firstOrNull { it.id == p.profileId }
+            ?: state.presets.firstOrNull { artifact.isNotBlank() && it.id != "generic" && it.matches(artifact) }
+            ?: state.presets.firstOrNull { it.id == "generic" }
+        if (preset == null || artifact.isBlank()) {
+            message("历史记录缺少可识别的模型信息，未修改当前参数")
+            return
+        }
+        val installed = state.availableModels.any {
+            it.preset.id == preset.id && it.artifactName == artifact
+        }
         updateForm {
             it.copy(
-                modelId = preset?.id ?: it.modelId,
+                modelId = preset.id,
+                modelArtifact = artifact,
+                textEncoder = p.textEncoder,
+                vae = p.vae,
                 positive = p.positive,
                 negative = p.negative,
                 steps = if (p.steps > 0) p.steps else it.steps,
@@ -793,9 +869,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 seedLocked = true,
                 autoQuality = false,
                 autoNegative = false,
+                lora = p.lora,
+                loraStrength = p.loraStrength,
             )
         }
-        message("参数已填回生成页（种子已固定）")
+        message(
+            if (installed) "参数已填回生成页（种子已固定）"
+            else "参数已填回，但原模型 $artifact 当前未安装，请安装后再生成",
+        )
     }
 
     suspend fun loadImageBitmap(ref: ImageRef, targetW: Int, targetH: Int): android.graphics.Bitmap? {
@@ -859,16 +940,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .ifBlank { s.colabAccelerator.shortLabel }
     }
 
-    private fun nodeLabel(node: String?): String? = when (node) {
-        "1", "2" -> "加载模型"
-        "3", "4" -> "文本编码"
-        "5" -> "加载模型"
-        "6" -> "准备画布"
-        "7" -> "采样"
-        "8" -> "VAE 解码"
-        "9" -> "保存图片"
-        "10" -> "加载 LoRA"
-        else -> node?.let { "节点 $it" }
+    private fun nodeLabel(node: String?): String? {
+        if (node == null) return null
+        return when (activeGraph?.optJSONObject(node)?.optString("class_type")) {
+            "CLIPLoader", "VAELoader", "UNETLoader", "CheckpointLoaderSimple" -> "加载模型"
+            "CLIPTextEncode" -> "文本编码"
+            "EmptyLatentImage", "EmptySD3LatentImage" -> "准备画布"
+            "KSampler", "KSamplerAdvanced" -> "采样"
+            "VAEDecode" -> "VAE 解码"
+            "SaveImage" -> "保存图片"
+            "LoraLoader", "LoraLoaderModelOnly" -> "加载 LoRA"
+            else -> "执行节点"
+        }
     }
 
     fun formatCreated(seconds: Long): String {

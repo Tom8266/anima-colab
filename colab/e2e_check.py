@@ -73,6 +73,14 @@ def main(argv=None):
     parser.add_argument("--out-dir", default="outputs")
     parser.add_argument("--ws-timeout", type=float, default=300.0)
     parser.add_argument("--seed", type=int, default=424242)
+    parser.add_argument("--model-id", default="base")
+    parser.add_argument("--model", default="anima-base-v1.0.safetensors")
+    parser.add_argument("--text-encoder", default="qwen_3_06b_base.safetensors")
+    parser.add_argument("--vae", default="qwen_image_vae.safetensors")
+    parser.add_argument("--steps", type=int, default=30)
+    parser.add_argument("--cfg", type=float, default=4.5)
+    parser.add_argument("--sampler", default="er_sde")
+    parser.add_argument("--scheduler", default="simple")
     args = parser.parse_args(argv)
 
     url, token = args.url, args.token
@@ -130,7 +138,7 @@ def main(argv=None):
     resp = get("/anima/v1/info", timeout=60)
     info = resp.json() if resp.status_code == 200 else {}
     unet_names = [u.get("name") for u in info.get("unets", [])]
-    record("info", resp.status_code == 200 and "anima-base-v1.0.safetensors" in unet_names,
+    record("info", resp.status_code == 200 and args.model in unet_names,
            "unets=%s defaults=%s" % (unet_names, info.get("defaults")))
     sampler_ok = info.get("samplers") and "er_sde" in info.get("samplers")
     record("info_samplers", bool(sampler_ok), info.get("samplers"))
@@ -147,11 +155,17 @@ def main(argv=None):
     summary["queue"] = queue
 
     # ---- 5. POST /prompt --------------------------------------------------
-    print("== 5. POST /prompt (base, 30 steps, CFG 4.5, 1024x1024)")
+    print("== 5. POST /prompt (%s, %d steps, CFG %s, 1024x1024)" % (args.model, args.steps, args.cfg))
     client_id = str(uuid.uuid4())
     graph = json.loads(json.dumps(GRAPH))
-    graph["7"]["inputs"]["seed"] = args.seed
-    payload = {"prompt": graph, "client_id": client_id}
+    graph["1"]["inputs"]["clip_name"] = args.text_encoder
+    graph["2"]["inputs"]["vae_name"] = args.vae
+    graph["5"]["inputs"]["unet_name"] = args.model
+    graph["7"]["inputs"].update({"seed": args.seed, "steps": args.steps, "cfg": args.cfg,
+                                 "sampler_name": args.sampler, "scheduler": args.scheduler})
+    metadata = {"profileId": args.model_id, "workflowId": "anima-qwen-v1", "artifact": args.model,
+                "textEncoder": args.text_encoder, "vae": args.vae, "lora": "", "loraStrength": 1.0}
+    payload = {"prompt": graph, "client_id": client_id, "extra_data": {"anima": metadata}}
     submit_at = time.time()
     resp = session.post(url + "/prompt", json=payload, headers=headers, proxies=proxies, timeout=60)
     prompt_resp = {}
@@ -202,8 +216,9 @@ def main(argv=None):
            "%.1fs since submit" % (time.time() - poll_started) if item else "timeout")
     summary["history_item"] = item
     params = (item or {}).get("params") or {}
-    expected = {"model": "anima-base-v1.0.safetensors", "steps": 30, "cfg": 4.5,
-                "sampler": "er_sde", "scheduler": "simple", "width": 1024, "height": 1024,
+    expected = {"model": args.model, "profileId": args.model_id, "artifact": args.model,
+                "textEncoder": args.text_encoder, "vae": args.vae, "steps": args.steps, "cfg": args.cfg,
+                "sampler": args.sampler, "scheduler": args.scheduler, "width": 1024, "height": 1024,
                 "seed": args.seed}
     mismatched = {k: (params.get(k), v) for k, v in expected.items() if params.get(k) != v}
     record("history_params", not mismatched, mismatched or "exact match, batch=%s"

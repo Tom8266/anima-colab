@@ -710,10 +710,16 @@ private fun ModelCard(state: UiState, vm: AppViewModel) {
         },
     )
     ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
-        if (models.isEmpty()) {
+        if (state.modelCatalogError != null) {
+            Text(
+                state.modelCatalogError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        } else if (models.isEmpty()) {
             Text(
                 if (state.connection is ConnectionState.Ready) {
-                    "服务器没有可用模型，先在 Colab 部署 base"
+                    "服务器没有可用模型，请在 Colab 安装模型及其依赖"
                 } else {
                     "连接后自动识别已装模型"
                 },
@@ -721,15 +727,42 @@ private fun ModelCard(state: UiState, vm: AppViewModel) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
+            val selected = models.firstOrNull {
+                it.preset.id == state.form.modelId && it.artifactName == state.form.modelArtifact
+            }
             ChoiceChips(
-                options = models.map { (preset, _) -> ChipOption(preset.id, preset.display) },
-                selectedValue = state.form.modelId,
+                options = models.map { model ->
+                    val duplicate = models.count { it.preset.id == model.preset.id } > 1
+                    ChipOption(
+                        model.selection.key,
+                        if (duplicate) "${model.preset.display} · ${model.artifactName}" else model.preset.display,
+                    )
+                },
+                selectedValue = selected?.selection?.key.orEmpty(),
                 onSelect = vm::setModel,
             )
-            val desc = state.currentPreset?.desc
+            val desc = selected?.preset?.desc ?: state.currentPreset?.desc
             if (!desc.isNullOrBlank()) {
                 Spacer(Modifier.height(Spacing.md))
                 TagLine(desc)
+            }
+            if (selected != null) {
+                Spacer(Modifier.height(Spacing.sm))
+                MetaText("${selected.artifactName} · ${selected.preset.workflowId}")
+                if (selected.missingDependencies.isNotEmpty()) {
+                    Text(
+                        "缺少依赖：${selected.missingDependencies.joinToString("、")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            } else if (state.connection is ConnectionState.Ready) {
+                Spacer(Modifier.height(Spacing.sm))
+                Text(
+                    "当前选择的模型未安装，请重新选择；不会自动使用其他权重",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
@@ -799,6 +832,7 @@ private fun PromptCard(
             )
         }
         Spacer(Modifier.height(Spacing.sm))
+        if (state.currentPreset?.capabilities?.negativePrompt != false) {
         Column(Modifier.animateContentSize(animationSpec = SizeSpring)) {
             Surface(
                 onClick = { negativeExpanded = !negativeExpanded },
@@ -857,6 +891,7 @@ private fun PromptCard(
                     description = "留空时自动使用模型预设负向",
                 )
             }
+        }
         }
         Spacer(Modifier.height(Spacing.md))
         Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
@@ -1077,7 +1112,7 @@ private fun ParamsCard(
                     }
                 }
                 val loras = info?.loras.orEmpty()
-                if (loras.isNotEmpty()) {
+                if (loras.isNotEmpty() && state.currentPreset?.capabilities?.modelOnlyLora != false) {
                     Spacer(Modifier.height(Spacing.md))
                     DropdownField(
                         label = "LoRA",
@@ -1612,18 +1647,7 @@ private fun MoreSizesMenu(options: List<Pair<Int, Int>>, onSelect: (Int, Int) ->
     }
 }
 
-/** ComfyUI 节点 id → 中文阶段名（与 ViewModel 的命名保持一致）。 */
-private fun nodeLabel(node: String?): String = when (node) {
-    null, "" -> "采样"
-    "1", "2", "5" -> "加载模型"
-    "3", "4" -> "文本编码"
-    "6" -> "准备画布"
-    "7" -> "采样"
-    "8" -> "VAE 解码"
-    "9" -> "保存图片"
-    "10" -> "加载 LoRA"
-    else -> "节点 $node"
-}
+private fun nodeLabel(node: String?): String = node?.takeIf { it.isNotBlank() } ?: "采样"
 
 @Composable
 private fun FailedCard(state: UiState, vm: AppViewModel) {

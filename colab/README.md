@@ -94,8 +94,9 @@ python3 colab/e2e_check.py --pair-file /tmp/pair.txt --out-dir outputs \
 
 ## 已知限制
 
-- 只部署 `anima-base-v1.0`（v1 契约）；换 turbo/aesthetic 需扩展 `deploy_script.py` 的
-  `MODELS` 并改 App 参数，不在本版范围。
+- 模型权威目录为 `model_catalog.json`，由 `build_notebook.py` 同步到 App 和部署脚本。默认只自动下载
+  `base`；其他已注册变体在未配置可靠 URL 前需手工放入 ComfyUI。新增同拓扑模型只加目录项；
+  新拓扑还需在 Android `WorkflowAdapters.kt` 增加适配器并做真实出图验收。
 - 免费 Colab 单会话 1-3 小时、`/content` 随会话清空；掉线后重跑一键流程会重新下载模型
   （约 3-4 分钟）并生成新 PAIR。
 - T4（`--force-fp16`）与 TPU v5e1（`--bf16-unet` + 11 处设备补丁）均已接入；TPU 为实验档：

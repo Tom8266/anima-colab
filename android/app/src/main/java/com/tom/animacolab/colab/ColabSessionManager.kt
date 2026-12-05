@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -26,6 +28,13 @@ import java.util.UUID
  * TPU 模式通过环境变量 `ANIMA_ACCELERATOR=tpu` 让部署脚本打 ComfyUI 设备补丁、
  * 改用 bf16 启动；每个 kernel 都是新建的，避免 kernel 先 import torch 占住 TPU。
  */
+internal fun deployEnvironmentPrefix(accelerator: ColabAccelerator, modelIds: Set<String>): String {
+    val models = JSONArray(modelIds.sorted()).toString()
+    return "import os\n" +
+        "os.environ['ANIMA_ACCELERATOR'] = '${accelerator.deployMode}'\n" +
+        "os.environ['ANIMA_MODEL_IDS'] = ${JSONObject.quote(models)}\n"
+}
+
 class ColabSessionManager(
     private val context: Context,
     private val auth: GoogleAuth,
@@ -135,7 +144,7 @@ class ColabSessionManager(
             store.kernelId = kernelId
             appendLog("kernel 已创建：$kernelId")
 
-            appendLog("开始部署 ComfyUI + Anima（${accelerator.label}，首次约 3-5 分钟，已部署过会快很多）…")
+            appendLog("开始部署 ComfyUI + 所选模型（${accelerator.label}，首次约 3-5 分钟，已部署过会快很多）…")
             _state.value = State.Deploying("部署中…", _logs.value.size)
 
             val parser = LineBuffer()
@@ -295,7 +304,7 @@ class ColabSessionManager(
             .bufferedReader(Charsets.UTF_8).use { it.readText() }
         // 部署脚本同时用于笔记本的“运行时自动识别”；App 明确知道申请的是哪种卡，
         // 用环境变量传下去，脚本会在检测结果不一致时快速失败并给出提示。
-        return "import os\nos.environ['ANIMA_ACCELERATOR'] = '${accelerator.deployMode}'\n" + source
+        return deployEnvironmentPrefix(accelerator, store.modelIds) + source
     }
 
     private fun rememberProxy(proxy: RuntimeProxyInfo) {

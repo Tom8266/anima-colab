@@ -117,7 +117,9 @@ INFO_PAYLOAD = {
     "unets": [
         {"name": "anima-base-v1.0.safetensors", "size_gb": 3.9},
         {"name": "anima-aesthetic-v1.1.safetensors", "size_gb": 3.9},
+        {"name": "community-anima-custom.safetensors", "size_gb": 3.9},
     ],
+    "checkpoints": [],
     "loras": [],
     "vaes": [{"name": "qwen_image_vae.safetensors"}],
     "text_encoders": [{"name": "qwen_3_06b_base.safetensors"}],
@@ -375,7 +377,11 @@ class MockState:
             n = self.prompt_counter
         pid = "mock-%04d" % n
         filename = "anima_%05d_.png" % (100 + n)
-        params = extract_params(prompt)
+        params = extract_params(prompt, body.get("extra_data"))
+        sampler_node = next((str(key) for key, node in prompt.items()
+                             if isinstance(node, dict) and node.get("class_type") in ("KSampler", "KSamplerAdvanced")), "7")
+        save_node = next((str(key) for key, node in prompt.items()
+                          if isinstance(node, dict) and node.get("class_type") == "SaveImage"), "9")
         item = {
             "prompt_id": pid,
             "status": "success",
@@ -385,11 +391,11 @@ class MockState:
         }
         with self.lock:
             self.running += 1
-        t = threading.Thread(target=self._simulate, args=(pid, item), daemon=True)
+        t = threading.Thread(target=self._simulate, args=(pid, item, sampler_node, save_node), daemon=True)
         t.start()
         return pid
 
-    def _simulate(self, pid, item):
+    def _simulate(self, pid, item, sampler_node, save_node):
         """按 --sim-seconds 模拟 ComfyUI 事件流（默认 6 秒），完成后把记录放进 history。"""
         steps = item["params"].get("steps") or 30
         steps = max(1, min(int(steps), 60))
@@ -398,52 +404,97 @@ class MockState:
             self.broadcast({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 1}}}})
             self.broadcast({"type": "execution_start", "data": {
                 "prompt_id": pid, "timestamp": int(time.time() * 1000)}})
-            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": "7"}})
+            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": sampler_node}})
             time.sleep(0.15)
             for i in range(1, steps + 1):
                 self.broadcast({"type": "progress", "data": {
-                    "prompt_id": pid, "node": "7", "value": i, "max": steps}})
+                    "prompt_id": pid, "node": sampler_node, "value": i, "max": steps}})
                 time.sleep(interval)
             image = item["images"][0]
             self.broadcast({"type": "executed", "data": {
-                "prompt_id": pid, "node": "9",
+                "prompt_id": pid, "node": save_node,
                 "output": {"images": [image]}}})
-            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": None}})
             with self.lock:
                 self.running = max(0, self.running - 1)
                 self.prompts[pid] = item
                 self.history.insert(0, item)
             self.broadcast({"type": "execution_success", "data": {"prompt_id": pid}})
+            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": None}})
             self.broadcast({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 0}}}})
         except Exception:  # noqa: BLE001 - 模拟线程不允许拖垮网关
             with self.lock:
                 self.running = max(0, self.running - 1)
 
 
-def extract_params(prompt):
-    """从契约 §5 固定节点图里抽参数（与 colab/gateway.py 的 _history_params 对齐）。"""
+def extract_params(prompt, extra_data=None):
+    """按 class_type / 连接提取参数，并用 App 元数据补齐模型身份。"""
     params = {
-        "model": "", "positive": "", "negative": "",
-        "seed": 0, "steps": 0, "cfg": 0.0,
+        "model": "", "profileId": "", "workflowId": "", "artifact": "",
+        "textEncoder": "", "vae": "", "lora": None, "loraStrength": 1.0,
+        "positive": "", "negative": "", "seed": 0, "steps": 0, "cfg": 0.0,
         "sampler": "", "scheduler": "", "width": 0, "height": 0, "batch": 1,
     }
-    try:
-        unet = prompt.get("5", {}).get("inputs", {})
-        params["model"] = unet.get("unet_name", "") or ""
-        params["positive"] = prompt.get("3", {}).get("inputs", {}).get("text", "") or ""
-        params["negative"] = prompt.get("4", {}).get("inputs", {}).get("text", "") or ""
-        ks = prompt.get("7", {}).get("inputs", {})
-        params["seed"] = ks.get("seed") or 0
-        params["steps"] = ks.get("steps") or 0
-        params["cfg"] = ks.get("cfg") or 0.0
-        params["sampler"] = ks.get("sampler_name", "") or ""
-        params["scheduler"] = ks.get("scheduler", "") or ""
-        latent = prompt.get("6", {}).get("inputs", {})
-        params["width"] = latent.get("width") or 0
-        params["height"] = latent.get("height") or 0
-        params["batch"] = latent.get("batch_size") or 1
-    except (AttributeError, TypeError):
-        pass
+    nodes = {str(key): value for key, value in prompt.items()
+             if isinstance(value, dict) and isinstance(value.get("inputs"), dict)}
+
+    def linked(reference):
+        return nodes.get(str(reference[0])) if isinstance(reference, (list, tuple)) and reference else None
+
+    def first(types):
+        return next((node for node in nodes.values() if node.get("class_type") in types), None)
+
+    sampler_node = first(("KSampler", "KSamplerAdvanced"))
+    ks = sampler_node.get("inputs", {}) if sampler_node else {}
+    params.update({
+        "seed": ks.get("seed") or 0, "steps": ks.get("steps") or 0,
+        "cfg": ks.get("cfg") or 0.0, "sampler": ks.get("sampler_name", "") or "",
+        "scheduler": ks.get("scheduler", "") or "",
+    })
+    for key in ("positive", "negative"):
+        encoder = linked(ks.get(key))
+        if encoder and encoder.get("class_type") == "CLIPTextEncode":
+            params[key] = encoder.get("inputs", {}).get("text", "") or ""
+    latent = linked(ks.get("latent_image")) or first(("EmptyLatentImage", "EmptySD3LatentImage"))
+    if latent:
+        inputs = latent.get("inputs", {})
+        params.update({"width": inputs.get("width") or 0, "height": inputs.get("height") or 0,
+                       "batch": inputs.get("batch_size") or 1})
+    model_ref = ks.get("model")
+    seen = set()
+    while model_ref is not None:
+        node = linked(model_ref)
+        if node is None or str(model_ref[0]) in seen:
+            break
+        seen.add(str(model_ref[0]))
+        inputs = node.get("inputs", {})
+        class_type = node.get("class_type")
+        if class_type in ("LoraLoaderModelOnly", "LoraLoader"):
+            params["lora"] = inputs.get("lora_name") or None
+            params["loraStrength"] = inputs.get("strength_model", 1.0)
+            model_ref = inputs.get("model")
+            continue
+        if class_type == "UNETLoader":
+            params["model"] = inputs.get("unet_name", "") or ""
+        elif class_type in ("CheckpointLoaderSimple", "CheckpointLoader"):
+            params["model"] = inputs.get("ckpt_name", "") or ""
+        break
+    positive = linked(ks.get("positive"))
+    clip = linked(positive.get("inputs", {}).get("clip")) if positive else first(("CLIPLoader",))
+    if clip:
+        params["textEncoder"] = clip.get("inputs", {}).get("clip_name", "") or ""
+    decoder = first(("VAEDecode",))
+    vae = linked(decoder.get("inputs", {}).get("vae")) if decoder else first(("VAELoader",))
+    if vae:
+        params["vae"] = vae.get("inputs", {}).get("vae_name", "") or ""
+    metadata = extra_data.get("anima") if isinstance(extra_data, dict) else None
+    if isinstance(metadata, dict):
+        for key in ("profileId", "workflowId", "artifact", "textEncoder", "vae", "loraStrength"):
+            if key in metadata and metadata[key] is not None:
+                params[key] = metadata[key]
+        if "lora" in metadata:
+            params["lora"] = metadata.get("lora") or None
+        if metadata.get("artifact"):
+            params["model"] = metadata["artifact"]
     return params
 
 

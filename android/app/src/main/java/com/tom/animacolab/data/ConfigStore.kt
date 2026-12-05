@@ -57,6 +57,9 @@ class ConfigStore(context: Context) {
         val d = FormState()
         return FormState(
             modelId = sp.getString("f_model", d.modelId).orEmpty().ifBlank { d.modelId },
+            modelArtifact = sp.getString("f_model_artifact", "").orEmpty(),
+            textEncoder = sp.getString("f_text_encoder", "").orEmpty(),
+            vae = sp.getString("f_vae", "").orEmpty(),
             positive = sp.getString("f_positive", "") ?: "",
             negative = sp.getString("f_negative", "") ?: "",
             steps = sp.getInt("f_steps", d.steps),
@@ -78,6 +81,9 @@ class ConfigStore(context: Context) {
     fun saveForm(f: FormState) {
         sp.edit()
             .putString("f_model", f.modelId)
+            .putString("f_model_artifact", f.modelArtifact)
+            .putString("f_text_encoder", f.textEncoder)
+            .putString("f_vae", f.vae)
             .putString("f_positive", f.positive)
             .putString("f_negative", f.negative)
             .putInt("f_steps", f.steps)
@@ -107,10 +113,13 @@ class ConfigStore(context: Context) {
                     id = o.optString("id"),
                     name = o.optString("name"),
                     model = o.optString("model").ifBlank { null },
+                    artifact = o.optString("artifact").ifBlank { null },
                     prompt = o.optString("prompt"),
                     negative = o.optString("negative"),
                     steps = o.optInt("steps", 0).takeIf { it > 0 },
                     cfg = o.optDouble("cfg", 0.0).takeIf { it > 0.0 },
+                    sampler = o.optString("sampler").ifBlank { null },
+                    scheduler = o.optString("scheduler").ifBlank { null },
                     width = o.optInt("width", 0).takeIf { it > 0 },
                     height = o.optInt("height", 0).takeIf { it > 0 },
                     note = o.optString("note").ifBlank { null },
@@ -140,10 +149,13 @@ class ConfigStore(context: Context) {
                 .put("id", t.id)
                 .put("name", t.name)
                 .put("model", t.model ?: "")
+                .put("artifact", t.artifact ?: "")
                 .put("prompt", t.prompt)
                 .put("negative", t.negative)
                 .put("steps", t.steps ?: 0)
                 .put("cfg", t.cfg ?: 0.0)
+                .put("sampler", t.sampler ?: "")
+                .put("scheduler", t.scheduler ?: "")
                 .put("width", t.width ?: 0)
                 .put("height", t.height ?: 0)
                 .put("note", t.note ?: "")

@@ -22,12 +22,12 @@
 ```
 手机 Anima App ──HTTPS/WSS──> xxx.trycloudflare.com（Cloudflare 快速隧道）──> Colab VM
                                                     ├─ gateway.py  127.0.0.1:8081（Bearer token 鉴权）
-                                                    └─ ComfyUI     127.0.0.1:8188（只装 anima-base-v1.0）
+                                                    └─ ComfyUI     127.0.0.1:8188（默认装 anima-base-v1.0）
 ```
 
 - ComfyUI 只监听 VM 本机，公网只暴露带 token 的网关；网关只放行 App 需要的接口。
 - 每次会话 token 随机生成（`secrets.token_urlsafe(24)`），不写死、不进日志。
-- 只下载 3 个文件：`anima-base-v1.0.safetensors`（3.9G）+ `qwen_3_06b_base.safetensors`（1.2G）
+- 默认下载 3 个文件：`anima-base-v1.0.safetensors`（3.9G）+ `qwen_3_06b_base.safetensors`（1.2G）
   + `qwen_image_vae.safetensors`（243M），共约 5.3GB。
 - T4 用 fp16（`--force-fp16`）；TPU v5e1 用 bf16（`--bf16-unet`，部署时自动打 11 处 ComfyUI 设备补丁）。
 
@@ -98,7 +98,7 @@
 | ComfyUI 启动超时 | 看 cell 输出的 `/content/comfy.log` 尾部：常见是模型没下完（重跑步骤 2/4-B）或显存被别的进程占用（重启运行时）。 |
 | 出图卡住 / 超过 3 分钟没结果 | 手机端取消后 `POST /anima/v1/interrupt`，或重连 WS；服务端 `GET /anima/v1/queue` 可看排队。 |
 | 生成很慢 | T4 上 base 30 步 CFG 4.5 约 65-90 秒属正常；App 端别把超时设太短。 |
-| 想换模型（turbo/aesthetic） | v1 只部署 base；`/anima/v1/info` 会告诉 App 实际可用模型。扩展部署需改 notebook（见 `colab/README.md` 开发者部分）。 |
+| 想换模型（turbo/aesthetic） | 启动前在设置页选择具有下载配置的模型；其他变体可手工放入 ComfyUI。`/anima/v1/info` 会告诉 App 实际可用模型，扩展方法见 `colab/README.md`。 |
 
 ## 7. 安全与合规
 

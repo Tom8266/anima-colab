@@ -7,15 +7,22 @@ Colab), so always rebuild after editing the gateway source.
 import json
 from pathlib import Path
 
+from model_catalog import load_catalog, validate_asset_references
+
 ROOT = Path(__file__).resolve().parent.parent  # repo root
 OUT = ROOT / "colab" / "anima_colab.ipynb"
 
 gateway_source = (ROOT / "colab" / "gateway.py").read_text(encoding="utf-8")
 assert "'''" not in gateway_source, "gateway.py must not contain triple single quotes"
+catalog = load_catalog()
+templates_asset = json.loads((ROOT / "android" / "app" / "src" / "main" / "assets" / "templates.json").read_text(encoding="utf-8"))
+validate_asset_references(catalog, templates_asset)
+catalog_source = (ROOT / "colab" / "model_catalog.py").read_text(encoding="utf-8")
+assert "'''" not in catalog_source, "model_catalog.py must not contain triple single quotes"
 
 MD_INTRO = r"""# Anima on Colab T4 / TPU v5e1（手机独立方案服务端）
 
-一键在 **免费 Colab** 上部署：ComfyUI（只装 Anima base）+ token 鉴权网关 + Cloudflare 快速隧道。
+一键在 **免费 Colab** 上部署：ComfyUI + 按需选择的模型及依赖 + token 鉴权网关 + Cloudflare 快速隧道。
 支持两种运行时：
 
 | 运行时 | 精度 | 速度（1024² / 30 步） | 说明 |
@@ -38,7 +45,7 @@ PAIR: https://xxxx-xxxx.trycloudflare.com|<随机 token>
 
 ## 说明
 
-- 只下载 `anima-base-v1.0`（3.9G）+ Qwen3 文本编码器（1.2G）+ Qwen VAE（243M），不装其它模型。
+- 默认下载 `anima-base-v1.0` + Qwen3 文本编码器 + Qwen VAE；App 可在启动前选择其他具有完整下载配置的模型，共享依赖不会重复下载。
 - 笔记本可重复运行（幂等）：已存在的 ComfyUI / 模型 / 隧道 / token 都会复用，不重复下载。
 - 下载中途断掉也安全：`.part` 文件会续传，重跑对应 cell 即可。
 - **TPU 模式**：部署脚本会给 ComfyUI 打 11 处 TPU 设备补丁，并固定到验证过的版本
@@ -54,7 +61,7 @@ MD_STEPS = r"""## 部署步骤（全部运行即可，无需改代码）
 | 步骤 | 内容 | 首次耗时 |
 |---|---|---|
 | 1 | 环境检查（T4 / TPU v5e1 / 磁盘） | 秒级 |
-| 2 | 克隆 ComfyUI + 安装依赖 + 下载 3 个模型文件（5.3GB） | 5-10 分钟 |
+| 2 | 克隆 ComfyUI + 安装依赖 + 下载所选模型及依赖（默认约 5.3GB） | 5-10 分钟 |
 | 3 | 启动 ComfyUI（T4 `--force-fp16`；TPU 打补丁 + `--bf16-unet`） | 20-60 秒 |
 | 4 | 启动 token 网关（127.0.0.1:8081） | 2 秒 |
 | 5 | 启动 cloudflared 快速隧道并打印 `PAIR` | 10-40 秒 |
@@ -97,15 +104,6 @@ GATEWAY_PY = CONTENT / "anima_gateway.py"
 # 升级 ComfyUI 前先重测 11 处补丁（复现命令见 colab/README.md）。
 COMFY_TPU_TAG = "v0.46.2"
 
-HF_FILES = "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files"
-MODELS = [
-    ("diffusion_models", "anima-base-v1.0.safetensors",
-     HF_FILES + "/diffusion_models/anima-base-v1.0.safetensors", 3_500_000_000),
-    ("text_encoders", "qwen_3_06b_base.safetensors",
-     HF_FILES + "/text_encoders/qwen_3_06b_base.safetensors", 1_000_000_000),
-    ("vae", "qwen_image_vae.safetensors",
-     HF_FILES + "/vae/qwen_image_vae.safetensors", 200_000_000),
-]
 CLOUDFLARED_URL = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download/"
     "cloudflared-linux-amd64"
@@ -203,6 +201,9 @@ def kill_matching(pattern):
     subprocess.run(["kill", "-9"] + pids, check=False)
     time.sleep(1)
 '''
+CODE_HELPERS += "\n" + catalog_source
+CODE_HELPERS += "\nMODEL_CATALOG = " + repr(catalog) + "\n"
+CODE_HELPERS += '''\nREQUESTED_MODEL_IDS = json.loads(os.environ.get("ANIMA_MODEL_IDS", "[\\"base\\"]"))\n'''
 
 CODE_ENV = r'''# =============================================================================
 # 步骤 1/4：环境检查（T4 GPU 或 TPU v5e1）
@@ -299,12 +300,17 @@ else:
     if "T4" not in DEVICE_LABEL:
         log("提示: T4 是验证过的档位；其它 GPU 用 fp16 通常也能跑。")
 
+MODELS = select_artifacts(MODEL_CATALOG, REQUESTED_MODEL_IDS, ACCELERATOR)
+MODEL_BYTES = sum(item["minBytes"] for item in MODELS)
+REQUIRED_DISK = max(12 * 1024 ** 3, MODEL_BYTES + 6 * 1024 ** 3)
+log("部署模型: %s" % ", ".join(REQUESTED_MODEL_IDS))
 usage = shutil.disk_usage(CONTENT)
 log("磁盘 /content: 共 %.1f GB，可用 %.1f GB" % (usage.total / 1024 ** 3, usage.free / 1024 ** 3))
-if usage.free < 12 * 1024 ** 3:
+if usage.free < REQUIRED_DISK:
     raise RuntimeError(
-        "/content 可用空间不足 12GB（当前 %.1f GB）。请「运行时 → 重新启动运行时」后重试。"
-        % (usage.free / 1024 ** 3)
+        "/content 可用空间不足：所选模型和运行环境约需 %.1f GB（当前 %.1f GB）。"
+        "请减少模型或重新启动运行时后重试。"
+        % (REQUIRED_DISK / 1024 ** 3, usage.free / 1024 ** 3)
     )
 log("环境检查通过（%s）" % DEVICE_LABEL)
 '''
@@ -434,10 +440,10 @@ except Exception:
 '''
 
 CODE_MODELS = r'''# =============================================================================
-# 步骤 2/4-B：下载 Anima base 模型 + 文本编码器 + VAE（幂等 + 断点续传）
+# 步骤 2/4-B：按模型目录下载所选权重及依赖（幂等 + 断点续传）
 # =============================================================================
 print("=" * 70)
-print("步骤 2/4-B：下载模型（约 5.3GB，首次约 2-6 分钟；已存在则跳过）")
+print("步骤 2/4-B：下载模型（约 %.2f GB；已存在则跳过）" % (MODEL_BYTES / 1024 ** 3))
 print("=" * 70)
 
 
@@ -485,9 +491,13 @@ def download(url, dest, min_bytes, retries=3):
     )
 
 
-for sub_dir, filename, url, min_bytes in MODELS:
-    download(url, COMFY / "models" / sub_dir / filename, min_bytes)
-log("三个模型文件全部就绪（base 3.9G + TE 1.2G + VAE 243M）")
+for artifact in MODELS:
+    download(
+        artifact["url"],
+        COMFY / "models" / artifact["subdirectory"] / artifact["filename"],
+        artifact["minBytes"],
+    )
+log("所选模型的 %d 个文件全部就绪" % len(MODELS))
 '''
 
 CODE_COMFY = r'''# =============================================================================
@@ -1003,15 +1013,15 @@ print("wrote %s (%d cells, %d bytes)" % (OUT, len(cells), OUT.stat().st_size))
 deploy_header = '''#!/usr/bin/env python3
 """Anima Colab T4 / TPU one-file deployment script (runs inside the Colab kernel).
 
-Self-contained: installs ComfyUI + anima-base + qwen TE/VAE, starts ComfyUI,
+Self-contained: installs ComfyUI + the selected model profiles and dependencies,
 starts the token-auth gateway and a Cloudflare quick tunnel, then prints
 
     PAIR: https://<random>.trycloudflare.com|<token>
 
 Accelerator:
     auto-detected (T4 via nvidia-smi, TPU via torch_tpu / TPU env vars).
-    The App sets ANIMA_ACCELERATOR=t4|tpu before sending this file, which also
-    acts as a guard: a mismatched Colab runtime fails fast with instructions.
+    The App sets ANIMA_ACCELERATOR=t4|tpu and ANIMA_MODEL_IDS before sending this
+    file. A mismatched runtime, unknown model or missing download URL fails fast.
     TPU mode pins ComfyUI to the tag its 11 device patches are verified against,
     skips torch/torchvision/torchaudio in requirements, and starts with
     --bf16-unet instead of --force-fp16.
@@ -1042,4 +1052,6 @@ if ASSETS.is_dir():
     (ASSETS / "anima_colab.ipynb").write_text(
         OUT.read_text(encoding="utf-8"), encoding="utf-8")
     (ASSETS / "colab_deploy.py").write_text(deploy_text, encoding="utf-8")
-    print("synced Android assets: colab_deploy.py + anima_colab.ipynb")
+    (ASSETS / "models.json").write_text(
+        json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("synced Android assets: colab_deploy.py + anima_colab.ipynb + models.json")

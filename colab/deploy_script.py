@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Anima Colab T4 / TPU one-file deployment script (runs inside the Colab kernel).
 
-Self-contained: installs ComfyUI + anima-base + qwen TE/VAE, starts ComfyUI,
+Self-contained: installs ComfyUI + the selected model profiles and dependencies,
 starts the token-auth gateway and a Cloudflare quick tunnel, then prints
 
     PAIR: https://<random>.trycloudflare.com|<token>
 
 Accelerator:
     auto-detected (T4 via nvidia-smi, TPU via torch_tpu / TPU env vars).
-    The App sets ANIMA_ACCELERATOR=t4|tpu before sending this file, which also
-    acts as a guard: a mismatched Colab runtime fails fast with instructions.
+    The App sets ANIMA_ACCELERATOR=t4|tpu and ANIMA_MODEL_IDS before sending this
+    file. A mismatched runtime, unknown model or missing download URL fails fast.
     TPU mode pins ComfyUI to the tag its 11 device patches are verified against,
     skips torch/torchvision/torchaudio in requirements, and starts with
     --bf16-unet instead of --force-fp16.
@@ -55,15 +55,6 @@ GATEWAY_PY = CONTENT / "anima_gateway.py"
 # 升级 ComfyUI 前先重测 11 处补丁（复现命令见 colab/README.md）。
 COMFY_TPU_TAG = "v0.46.2"
 
-HF_FILES = "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files"
-MODELS = [
-    ("diffusion_models", "anima-base-v1.0.safetensors",
-     HF_FILES + "/diffusion_models/anima-base-v1.0.safetensors", 3_500_000_000),
-    ("text_encoders", "qwen_3_06b_base.safetensors",
-     HF_FILES + "/text_encoders/qwen_3_06b_base.safetensors", 1_000_000_000),
-    ("vae", "qwen_image_vae.safetensors",
-     HF_FILES + "/vae/qwen_image_vae.safetensors", 200_000_000),
-]
 CLOUDFLARED_URL = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download/"
     "cloudflared-linux-amd64"
@@ -161,6 +152,121 @@ def kill_matching(pattern):
     subprocess.run(["kill", "-9"] + pids, check=False)
     time.sleep(1)
 
+"""Validation and deployment selection for the shared Anima model catalog."""
+import json
+from pathlib import Path
+
+
+def load_catalog(path=None):
+    source = Path(path) if path is not None else Path(__file__).with_name("model_catalog.json")
+    catalog = json.loads(source.read_text(encoding="utf-8"))
+    validate_catalog(catalog)
+    return catalog
+
+
+def validate_catalog(catalog):
+    if not isinstance(catalog, dict) or catalog.get("version") != 2:
+        raise ValueError("模型目录 version 必须为 2")
+    workflows = catalog.get("workflows")
+    models = catalog.get("models")
+    if not isinstance(workflows, list) or not workflows or not isinstance(models, list) or not models:
+        raise ValueError("模型目录必须包含 workflows 和 models")
+    workflow_ids = [item.get("id") for item in workflows if isinstance(item, dict)]
+    if len(workflow_ids) != len(workflows) or len(set(workflow_ids)) != len(workflow_ids):
+        raise ValueError("工作流 ID 缺失或重复")
+    ids = set()
+    recommended = 0
+    for model in models:
+        if not isinstance(model, dict):
+            raise ValueError("模型条目必须是对象")
+        model_id = model.get("id", "")
+        if not model_id or model_id in ids:
+            raise ValueError("模型 ID 缺失或重复: %r" % model_id)
+        ids.add(model_id)
+        if model.get("workflowId") not in workflow_ids:
+            raise ValueError("模型 %s 引用了未知工作流" % model_id)
+        recommended += 1 if model.get("recommended") else 0
+        defaults = model.get("defaults") or {}
+        for field in ("steps", "cfg", "sampler", "scheduler", "denoise", "sizes"):
+            if field not in defaults:
+                raise ValueError("模型 %s 缺少 defaults.%s" % (model_id, field))
+        if defaults["steps"] < 1 or not defaults["sizes"]:
+            raise ValueError("模型 %s 的默认步数或尺寸无效" % model_id)
+        roles = set()
+        for artifact in model.get("artifacts") or []:
+            role = artifact.get("role", "")
+            filename = artifact.get("filename", "")
+            subdirectory = artifact.get("subdirectory", "")
+            if not role or not filename or not subdirectory:
+                raise ValueError("模型 %s 存在不完整的 artifact" % model_id)
+            if role in roles:
+                raise ValueError("模型 %s 的 artifact role 重复: %s" % (model_id, role))
+            roles.add(role)
+            if artifact.get("url") and artifact.get("minBytes", 0) <= 0:
+                raise ValueError("可下载 artifact 必须提供 minBytes: %s" % filename)
+        if model.get("deployable", True) and "model" not in roles:
+            raise ValueError("可部署模型 %s 缺少主模型 artifact" % model_id)
+    if recommended != 1:
+        raise ValueError("模型目录必须且只能有一个推荐模型")
+    if "generic" not in ids:
+        raise ValueError("模型目录必须包含 generic")
+    return True
+
+
+def validate_asset_references(catalog, templates):
+    model_ids = {item["id"] for item in catalog.get("models", [])}
+    negative_ids = {item.get("id") for item in templates.get("negativePresets", [])}
+    for model in catalog.get("models", []):
+        negative = (model.get("promptPolicy") or {}).get("negativePreset", "")
+        if negative and negative not in negative_ids:
+            raise ValueError("模型 %s 引用了未知负向预设 %s" % (model["id"], negative))
+    for template in templates.get("templates", []):
+        model_id = template.get("model")
+        if model_id and model_id not in model_ids:
+            raise ValueError("模板 %s 引用了未知模型 %s" % (template.get("id"), model_id))
+    return True
+
+
+def model_by_id(catalog, model_id):
+    return next((item for item in catalog.get("models", []) if item.get("id") == model_id), None)
+
+
+def select_artifacts(catalog, model_ids, accelerator):
+    """Resolve downloadable artifacts, rejecting unknown or incomplete profiles."""
+    validate_catalog(catalog)
+    if not isinstance(model_ids, list) or not model_ids:
+        raise ValueError("至少选择一个要部署的模型")
+    selected = []
+    seen_models = set()
+    for model_id in model_ids:
+        if not isinstance(model_id, str) or not model_id or model_id in seen_models:
+            raise ValueError("模型 ID 为空或重复: %r" % model_id)
+        seen_models.add(model_id)
+        model = model_by_id(catalog, model_id)
+        if model is None or not model.get("deployable", True):
+            raise ValueError("未知或不可部署的模型: %s" % model_id)
+        supported = model.get("accelerators") or []
+        if supported and accelerator not in supported:
+            raise ValueError("模型 %s 不支持当前加速卡 %s" % (model_id, accelerator))
+        artifacts = model.get("artifacts") or []
+        if not any(item.get("role") == "model" for item in artifacts):
+            raise ValueError("模型 %s 未配置主模型下载，请手工安装到 ComfyUI" % model_id)
+        missing = [item.get("filename", item.get("role", "未知文件"))
+                   for item in artifacts if not item.get("url")]
+        if missing:
+            raise ValueError("模型 %s 缺少下载地址（%s），请手工安装到 ComfyUI"
+                             % (model_id, "、".join(missing)))
+        for artifact in artifacts:
+            key = (artifact["subdirectory"], artifact["filename"])
+            if any((item["subdirectory"], item["filename"]) == key for item in selected):
+                continue
+            selected.append(dict(artifact))
+    return selected
+
+MODEL_CATALOG = {'version': 2, 'workflows': [{'id': 'anima-qwen-v1', 'display': 'Anima UNET + Qwen 文本编码器'}], 'models': [{'id': 'base', 'display': 'Base v1.0', 'desc': '未精修底座，30-50 步 / CFG 4-5，必须加质量标签，画风上限最高', 'workflowId': 'anima-qwen-v1', 'recommended': True, 'accelerators': ['t4', 'tpu'], 'model': {'kind': 'unet', 'filename': 'anima-base-v1.0.safetensors', 'aliases': ['anima-base-v1.0', 'anima-base']}, 'artifacts': [{'role': 'model', 'kind': 'unet', 'subdirectory': 'diffusion_models', 'filename': 'anima-base-v1.0.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-base-v1.0.safetensors', 'minBytes': 3500000000}, {'role': 'textEncoder', 'kind': 'textEncoder', 'subdirectory': 'text_encoders', 'filename': 'qwen_3_06b_base.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', 'minBytes': 1000000000}, {'role': 'vae', 'kind': 'vae', 'subdirectory': 'vae', 'filename': 'qwen_image_vae.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors', 'minBytes': 200000000}], 'defaults': {'steps': 30, 'cfg': 4.5, 'sampler': 'er_sde', 'scheduler': 'simple', 'denoise': 1.0, 'sizes': [[1024, 1024], [832, 1216], [1216, 832]]}, 'promptPolicy': {'qualityPositive': 'masterpiece, best quality', 'negativePreset': 'base', 'autoQuality': True, 'autoNegative': True}, 'capabilities': {'negativePrompt': True, 'modelOnlyLora': True}}, {'id': 'aesthetic', 'display': 'Aesthetic v1.1', 'desc': '高质量微调，20-30 步 / CFG 4-4.5，默认出图最好看；不要加质量标签、负向不用 score_*', 'workflowId': 'anima-qwen-v1', 'accelerators': ['t4', 'tpu'], 'model': {'kind': 'unet', 'filename': 'anima-aesthetic-v1.1.safetensors', 'aliases': ['anima-aesthetic-v1.1', 'anima-aesthetic']}, 'artifacts': [{'role': 'model', 'kind': 'unet', 'subdirectory': 'diffusion_models', 'filename': 'anima-aesthetic-v1.1.safetensors', 'url': '', 'minBytes': 0}, {'role': 'textEncoder', 'kind': 'textEncoder', 'subdirectory': 'text_encoders', 'filename': 'qwen_3_06b_base.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', 'minBytes': 1000000000}, {'role': 'vae', 'kind': 'vae', 'subdirectory': 'vae', 'filename': 'qwen_image_vae.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors', 'minBytes': 200000000}], 'defaults': {'steps': 30, 'cfg': 4.5, 'sampler': 'er_sde', 'scheduler': 'simple', 'denoise': 1.0, 'sizes': [[1024, 1024], [832, 1216], [1216, 832]]}, 'promptPolicy': {'qualityPositive': '', 'negativePreset': 'aesthetic', 'autoQuality': False, 'autoNegative': True}, 'capabilities': {'negativePrompt': True, 'modelOnlyLora': True}}, {'id': 'turbo', 'display': 'Turbo v1.1', 'desc': '步数蒸馏版，12 步 / CFG 1.0，速度最快；CFG 1 下负向提示词无效', 'workflowId': 'anima-qwen-v1', 'accelerators': ['t4', 'tpu'], 'model': {'kind': 'unet', 'filename': 'anima-turbo-v1.1.safetensors', 'aliases': ['anima-turbo-v1.1', 'anima-turbo']}, 'artifacts': [{'role': 'model', 'kind': 'unet', 'subdirectory': 'diffusion_models', 'filename': 'anima-turbo-v1.1.safetensors', 'url': '', 'minBytes': 0}, {'role': 'textEncoder', 'kind': 'textEncoder', 'subdirectory': 'text_encoders', 'filename': 'qwen_3_06b_base.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', 'minBytes': 1000000000}, {'role': 'vae', 'kind': 'vae', 'subdirectory': 'vae', 'filename': 'qwen_image_vae.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors', 'minBytes': 200000000}], 'defaults': {'steps': 12, 'cfg': 1.0, 'sampler': 'euler', 'scheduler': 'simple', 'denoise': 1.0, 'sizes': [[1024, 1024], [832, 1216], [1216, 832]]}, 'promptPolicy': {'qualityPositive': 'masterpiece, best quality', 'negativePreset': 'turbo', 'autoQuality': False, 'autoNegative': True}, 'capabilities': {'negativePrompt': True, 'modelOnlyLora': True}}, {'id': 'kirazuri', 'display': 'Anima Kirazuri v4', 'desc': '全量重训（截止 2026-06），30-50 步 / CFG 4-5（官方例图 4.0），新番角色首选；可加 very aesthetic；挂 Turbo LoRA 时 12 步 / CFG 1', 'workflowId': 'anima-qwen-v1', 'deployable': False, 'accelerators': ['t4', 'tpu'], 'model': {'kind': 'unet', 'filename': '', 'aliases': ['kirazuri']}, 'artifacts': [{'role': 'textEncoder', 'kind': 'textEncoder', 'subdirectory': 'text_encoders', 'filename': 'qwen_3_06b_base.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', 'minBytes': 1000000000}, {'role': 'vae', 'kind': 'vae', 'subdirectory': 'vae', 'filename': 'qwen_image_vae.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors', 'minBytes': 200000000}], 'defaults': {'steps': 30, 'cfg': 4.0, 'sampler': 'er_sde', 'scheduler': 'simple', 'denoise': 1.0, 'sizes': [[1024, 1024], [832, 1216], [1216, 832]]}, 'promptPolicy': {'qualityPositive': 'very aesthetic, masterpiece, best quality', 'negativePreset': 'base', 'autoQuality': False, 'autoNegative': True}, 'capabilities': {'negativePrompt': True, 'modelOnlyLora': True}}, {'id': 'silvermoon', 'display': 'SilvermoonMix 2.9B', 'desc': '2.9B 系微调，手稳、多人强、不压画师 tag；28-50 步 / CFG 3-3.5', 'workflowId': 'anima-qwen-v1', 'deployable': False, 'accelerators': ['t4', 'tpu'], 'model': {'kind': 'unet', 'filename': '', 'aliases': ['silvermoon']}, 'artifacts': [{'role': 'textEncoder', 'kind': 'textEncoder', 'subdirectory': 'text_encoders', 'filename': 'qwen_3_06b_base.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', 'minBytes': 1000000000}, {'role': 'vae', 'kind': 'vae', 'subdirectory': 'vae', 'filename': 'qwen_image_vae.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors', 'minBytes': 200000000}], 'defaults': {'steps': 30, 'cfg': 3.5, 'sampler': 'euler', 'scheduler': 'simple', 'denoise': 1.0, 'sizes': [[1024, 1024], [832, 1216], [1216, 832]]}, 'promptPolicy': {'qualityPositive': 'masterpiece, best quality', 'negativePreset': 'base', 'autoQuality': True, 'autoNegative': True}, 'capabilities': {'negativePrompt': True, 'modelOnlyLora': True}}, {'id': '2.9b', 'display': 'Anima 2.9B', 'desc': '2.9B 扩层版（28 层扩到 40 层，截止 2026-07），28-50 步 / CFG 3-3.5；CFG 照搬 4.5 会过曝，官方例用 euler + sgm-uniform', 'workflowId': 'anima-qwen-v1', 'deployable': False, 'accelerators': ['t4', 'tpu'], 'model': {'kind': 'unet', 'filename': '', 'aliases': ['2.9b']}, 'artifacts': [{'role': 'textEncoder', 'kind': 'textEncoder', 'subdirectory': 'text_encoders', 'filename': 'qwen_3_06b_base.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', 'minBytes': 1000000000}, {'role': 'vae', 'kind': 'vae', 'subdirectory': 'vae', 'filename': 'qwen_image_vae.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors', 'minBytes': 200000000}], 'defaults': {'steps': 30, 'cfg': 3.5, 'sampler': 'euler', 'scheduler': 'simple', 'denoise': 1.0, 'sizes': [[1024, 1024], [832, 1216], [1216, 832]]}, 'promptPolicy': {'qualityPositive': 'masterpiece, best quality', 'negativePreset': 'base', 'autoQuality': True, 'autoNegative': True}, 'capabilities': {'negativePrompt': True, 'modelOnlyLora': True}}, {'id': 'generic', 'display': '通用 / 未知模型', 'desc': '按 Anima UNET + Qwen 兼容工作流尝试；未识别权重使用保守参数', 'workflowId': 'anima-qwen-v1', 'deployable': False, 'accelerators': ['t4', 'tpu'], 'model': {'kind': 'unet', 'filename': '', 'aliases': []}, 'artifacts': [{'role': 'textEncoder', 'kind': 'textEncoder', 'subdirectory': 'text_encoders', 'filename': 'qwen_3_06b_base.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors', 'minBytes': 1000000000}, {'role': 'vae', 'kind': 'vae', 'subdirectory': 'vae', 'filename': 'qwen_image_vae.safetensors', 'url': 'https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors', 'minBytes': 200000000}], 'defaults': {'steps': 30, 'cfg': 4.5, 'sampler': 'er_sde', 'scheduler': 'simple', 'denoise': 1.0, 'sizes': [[1024, 1024]]}, 'promptPolicy': {'qualityPositive': '', 'negativePreset': 'generic', 'autoQuality': True, 'autoNegative': True}, 'capabilities': {'negativePrompt': True, 'modelOnlyLora': True}}]}
+
+REQUESTED_MODEL_IDS = json.loads(os.environ.get("ANIMA_MODEL_IDS", "[\"base\"]"))
+
 # =============================================================================
 # 步骤 1/4：环境检查（T4 GPU 或 TPU v5e1）
 # =============================================================================
@@ -256,12 +362,17 @@ else:
     if "T4" not in DEVICE_LABEL:
         log("提示: T4 是验证过的档位；其它 GPU 用 fp16 通常也能跑。")
 
+MODELS = select_artifacts(MODEL_CATALOG, REQUESTED_MODEL_IDS, ACCELERATOR)
+MODEL_BYTES = sum(item["minBytes"] for item in MODELS)
+REQUIRED_DISK = max(12 * 1024 ** 3, MODEL_BYTES + 6 * 1024 ** 3)
+log("部署模型: %s" % ", ".join(REQUESTED_MODEL_IDS))
 usage = shutil.disk_usage(CONTENT)
 log("磁盘 /content: 共 %.1f GB，可用 %.1f GB" % (usage.total / 1024 ** 3, usage.free / 1024 ** 3))
-if usage.free < 12 * 1024 ** 3:
+if usage.free < REQUIRED_DISK:
     raise RuntimeError(
-        "/content 可用空间不足 12GB（当前 %.1f GB）。请「运行时 → 重新启动运行时」后重试。"
-        % (usage.free / 1024 ** 3)
+        "/content 可用空间不足：所选模型和运行环境约需 %.1f GB（当前 %.1f GB）。"
+        "请减少模型或重新启动运行时后重试。"
+        % (REQUIRED_DISK / 1024 ** 3, usage.free / 1024 ** 3)
     )
 log("环境检查通过（%s）" % DEVICE_LABEL)
 
@@ -389,10 +500,10 @@ except Exception:
     log("aiohttp 已安装: %s" % aiohttp.__version__)
 
 # =============================================================================
-# 步骤 2/4-B：下载 Anima base 模型 + 文本编码器 + VAE（幂等 + 断点续传）
+# 步骤 2/4-B：按模型目录下载所选权重及依赖（幂等 + 断点续传）
 # =============================================================================
 print("=" * 70)
-print("步骤 2/4-B：下载模型（约 5.3GB，首次约 2-6 分钟；已存在则跳过）")
+print("步骤 2/4-B：下载模型（约 %.2f GB；已存在则跳过）" % (MODEL_BYTES / 1024 ** 3))
 print("=" * 70)
 
 
@@ -440,9 +551,13 @@ def download(url, dest, min_bytes, retries=3):
     )
 
 
-for sub_dir, filename, url, min_bytes in MODELS:
-    download(url, COMFY / "models" / sub_dir / filename, min_bytes)
-log("三个模型文件全部就绪（base 3.9G + TE 1.2G + VAE 243M）")
+for artifact in MODELS:
+    download(
+        artifact["url"],
+        COMFY / "models" / artifact["subdirectory"] / artifact["filename"],
+        artifact["minBytes"],
+    )
+log("所选模型的 %d 个文件全部就绪" % len(MODELS))
 
 # =============================================================================
 # 步骤 2/4-C：启动 ComfyUI（T4: --force-fp16 / TPU: 打设备补丁 + --bf16-unet）
@@ -663,7 +778,7 @@ print("=" * 70)
 
 GATEWAY_SRC = r'''
 #!/usr/bin/env python3
-"""Anima Gateway: token-auth reverse proxy for ComfyUI (contract v1).
+"""Anima Gateway: token-auth reverse proxy for ComfyUI (contract v2).
 
 Exposes only the endpoints the Android App needs, on 127.0.0.1:8081.
 Public traffic arrives through a Cloudflare quick tunnel:
@@ -700,6 +815,7 @@ HEALTH_PATH = "/anima/v1/health"
 # name -> model sub directory, used to report accurate file sizes
 SIZE_DIRS = {
     "diffusion_models": "diffusion_models",
+    "checkpoints": "checkpoints",
     "text_encoders": "text_encoders",
     "vae": "vae",
     "loras": "loras",
@@ -811,10 +927,17 @@ def _comfy_error(resp):
         return _err(502, "comfy_unreachable")
 
 
-def _history_params(prompt_nodes):
-    """Extract generation params from the fixed contract v1 node graph."""
+def _history_params(prompt_nodes, extra_data=None):
+    """Extract generation params by node types and links, with optional App metadata."""
     params = {
         "model": "",
+        "profileId": "",
+        "workflowId": "",
+        "artifact": "",
+        "textEncoder": "",
+        "vae": "",
+        "lora": None,
+        "loraStrength": 1.0,
         "positive": "",
         "negative": "",
         "seed": None,
@@ -826,25 +949,97 @@ def _history_params(prompt_nodes):
         "height": None,
         "batch": None,
     }
-    if not isinstance(prompt_nodes, dict):
-        return params
-    try:
-        unet = prompt_nodes.get("5", {}).get("inputs", {})
-        params["model"] = unet.get("unet_name", "") or ""
-        params["positive"] = prompt_nodes.get("3", {}).get("inputs", {}).get("text", "") or ""
-        params["negative"] = prompt_nodes.get("4", {}).get("inputs", {}).get("text", "") or ""
-        ks = prompt_nodes.get("7", {}).get("inputs", {})
+    if isinstance(prompt_nodes, dict):
+        nodes = {
+            str(node_id): node for node_id, node in prompt_nodes.items()
+            if isinstance(node, dict) and isinstance(node.get("inputs"), dict)
+        }
+
+        def linked_node(reference):
+            if isinstance(reference, (list, tuple)) and reference:
+                return nodes.get(str(reference[0]))
+            return None
+
+        def first_node(class_types):
+            return next((node for node in nodes.values()
+                         if node.get("class_type") in class_types), None)
+
+        sampler_node = first_node(("KSampler", "KSamplerAdvanced"))
+        ks = sampler_node.get("inputs", {}) if sampler_node else {}
         params["seed"] = ks.get("seed")
         params["steps"] = ks.get("steps")
         params["cfg"] = ks.get("cfg")
         params["sampler"] = ks.get("sampler_name", "") or ""
         params["scheduler"] = ks.get("scheduler", "") or ""
-        latent = prompt_nodes.get("6", {}).get("inputs", {})
+
+        for key, target in (("positive", "positive"), ("negative", "negative")):
+            encoder = linked_node(ks.get(key))
+            if encoder is None or encoder.get("class_type") != "CLIPTextEncode":
+                encoder = first_node(("CLIPTextEncode",))
+                if target == "negative" and encoder is not None:
+                    encoders = [node for node in nodes.values()
+                                if node.get("class_type") == "CLIPTextEncode"]
+                    if len(encoders) > 1:
+                        encoder = encoders[1]
+            if encoder:
+                params[target] = encoder.get("inputs", {}).get("text", "") or ""
+
+        latent_node = linked_node(ks.get("latent_image"))
+        if latent_node is None:
+            latent_node = first_node(("EmptyLatentImage", "EmptySD3LatentImage"))
+        latent = latent_node.get("inputs", {}) if latent_node else {}
         params["width"] = latent.get("width")
         params["height"] = latent.get("height")
-        params["batch"] = latent.get("batch_size")
-    except (AttributeError, TypeError):
-        pass
+        params["batch"] = latent.get("batch_size", latent.get("batch"))
+
+        seen = set()
+        model_ref = ks.get("model")
+        while model_ref is not None:
+            model_node = linked_node(model_ref)
+            if model_node is None:
+                break
+            node_id = str(model_ref[0])
+            if node_id in seen:
+                break
+            seen.add(node_id)
+            inputs = model_node.get("inputs", {})
+            class_type = model_node.get("class_type")
+            if class_type in ("LoraLoaderModelOnly", "LoraLoader"):
+                if params["lora"] is None:
+                    params["lora"] = inputs.get("lora_name") or None
+                    params["loraStrength"] = inputs.get("strength_model", 1.0)
+                model_ref = inputs.get("model")
+                continue
+            if class_type == "UNETLoader":
+                params["model"] = inputs.get("unet_name", "") or ""
+            elif class_type in ("CheckpointLoaderSimple", "CheckpointLoader"):
+                params["model"] = inputs.get("ckpt_name", "") or ""
+            break
+
+        positive_node = linked_node(ks.get("positive"))
+        clip_node = linked_node(positive_node.get("inputs", {}).get("clip")) if positive_node else None
+        if clip_node is None:
+            clip_node = first_node(("CLIPLoader",))
+        if clip_node:
+            clip_inputs = clip_node.get("inputs", {})
+            params["textEncoder"] = clip_inputs.get("clip_name", clip_inputs.get("clip_name1", "")) or ""
+
+        decoder = first_node(("VAEDecode",))
+        vae_node = linked_node(decoder.get("inputs", {}).get("vae")) if decoder else None
+        if vae_node is None:
+            vae_node = first_node(("VAELoader",))
+        if vae_node:
+            params["vae"] = vae_node.get("inputs", {}).get("vae_name", "") or ""
+
+    metadata = extra_data.get("anima") if isinstance(extra_data, dict) else None
+    if isinstance(metadata, dict):
+        for key in ("profileId", "workflowId", "artifact", "textEncoder", "vae", "loraStrength"):
+            if key in metadata and metadata[key] is not None:
+                params[key] = metadata[key]
+        if "lora" in metadata:
+            params["lora"] = metadata.get("lora") or None
+        if metadata.get("artifact"):
+            params["model"] = metadata["artifact"]
     return params
 
 
@@ -874,10 +1069,13 @@ def _history_item(prompt_id, record):
         return None
 
     prompt_nodes = {}
+    extra_data = {}
     prompt_meta = record.get("prompt")
     if isinstance(prompt_meta, list) and len(prompt_meta) >= 3:
         if isinstance(prompt_meta[2], dict):
             prompt_nodes = prompt_meta[2]
+        if len(prompt_meta) >= 4 and isinstance(prompt_meta[3], dict):
+            extra_data = prompt_meta[3]
 
     created = 0
     status = record.get("status") or {}
@@ -903,7 +1101,7 @@ def _history_item(prompt_id, record):
         "status": state,
         "images": images,
         "created": created,
-        "params": _history_params(prompt_nodes),
+        "params": _history_params(prompt_nodes, extra_data),
     }
 
 
@@ -980,6 +1178,7 @@ async def handle_info(request):
         return _err(502, "comfy_unreachable")
 
     unets = _collect(info, ["UNETLoader"], "unet_name")
+    checkpoints = _collect(info, ["CheckpointLoaderSimple", "CheckpointLoader"], "ckpt_name")
     loras = _collect(info, ["LoraLoaderModelOnly", "LoraLoader"], "lora_name")
     vaes = _collect(info, ["VAELoader"], "vae_name")
     text_encoders = _collect(info, ["CLIPLoader"], "clip_name")
@@ -1003,6 +1202,7 @@ async def handle_info(request):
         {
             "ok": True,
             "unets": [{"name": n, "size_gb": _size_gb("diffusion_models", n)} for n in unets],
+            "checkpoints": [{"name": n, "size_gb": _size_gb("checkpoints", n)} for n in checkpoints],
             "loras": [{"name": n, "size_gb": _size_gb("loras", n)} for n in loras],
             "vaes": [{"name": n} for n in vaes],
             "text_encoders": [{"name": n} for n in text_encoders],

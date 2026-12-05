@@ -17,6 +17,18 @@ import java.util.UUID
  */
 class ColabProtocolTest {
 
+    @Test
+    fun deployPrefixSerializesModelIdsAsJson() {
+        val prefix = deployEnvironmentPrefix(ColabAccelerator.T4, linkedSetOf("aesthetic", "base"))
+        assertTrue(prefix.contains("os.environ['ANIMA_ACCELERATOR'] = 't4'"))
+        val assignment = prefix.lineSequence().first { it.startsWith("os.environ['ANIMA_MODEL_IDS']") }
+        val encoded = assignment.substringAfter(" = ")
+        val decoded = JSONObject("{\"value\":$encoded}").getString("value")
+        assertEquals(listOf("aesthetic", "base"), org.json.JSONArray(decoded).let { array ->
+            (0 until array.length()).map { array.getString(it) }
+        })
+    }
+
     // ---------------------------------------------------------- notebookHash
 
     @Test

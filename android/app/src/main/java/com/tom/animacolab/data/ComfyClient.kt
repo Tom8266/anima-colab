@@ -11,8 +11,27 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+
+internal class LoopbackBypassProxySelector(
+    private val fallback: ProxySelector? = ProxySelector.getDefault(),
+) : ProxySelector() {
+    override fun select(uri: URI): List<Proxy> =
+        if (isLoopback(uri)) listOf(Proxy.NO_PROXY) else fallback?.select(uri) ?: listOf(Proxy.NO_PROXY)
+
+    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
+        if (uri != null && !isLoopback(uri)) fallback?.connectFailed(uri, sa, ioe)
+    }
+
+    private fun isLoopback(uri: URI): Boolean =
+        uri.host.equals("localhost", ignoreCase = true) ||
+            uri.host == "127.0.0.1" || uri.host == "::1" || uri.host == "[::1]"
+}
 
 class ApiException(val userMessage: String, cause: Throwable? = null) : Exception(userMessage, cause)
 
@@ -20,6 +39,7 @@ class ApiException(val userMessage: String, cause: Throwable? = null) : Exceptio
 class ComfyClient {
 
     private val http: OkHttpClient = OkHttpClient.Builder()
+        .proxySelector(LoopbackBypassProxySelector())
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -35,8 +55,16 @@ class ComfyClient {
 
     suspend fun info(baseUrl: String, token: String): ServerInfo = request(baseUrl, token, "GET", "/anima/v1/info", null) { parseInfo(it) }
 
-    suspend fun submit(baseUrl: String, token: String, graph: JSONObject, clientId: String): String {
-        val body = JSONObject().put("prompt", graph).put("client_id", clientId)
+    suspend fun submit(
+        baseUrl: String,
+        token: String,
+        graph: JSONObject,
+        clientId: String,
+        model: ResolvedModel,
+        lora: String? = null,
+        loraStrength: Float = 1.0f,
+    ): String {
+        val body = submissionBody(graph, clientId, model, lora, loraStrength)
         val resp = request(baseUrl, token, "POST", "/prompt", body.toString()) { it }
         val pid = resp.optString("prompt_id")
         if (pid.isBlank()) throw ApiException("提交失败：服务器没有返回 prompt_id")
@@ -190,7 +218,7 @@ class ComfyClient {
         }
     }
 
-    private fun parseInfo(o: JSONObject): ServerInfo {
+    internal fun parseInfo(o: JSONObject): ServerInfo {
         fun names(arrName: String): List<String> {
             val arr = o.optJSONArray(arrName) ?: return emptyList()
             return (0 until arr.length()).mapNotNull { i ->
@@ -216,10 +244,11 @@ class ComfyClient {
             device = o.optString("device").ifBlank { null },
             vramTotalGb = o.optDouble("vram_total_gb", 0.0).takeIf { it > 0 },
             queue = QueueStatus(health?.optInt("running", 0) ?: 0, health?.optInt("pending", 0) ?: 0),
+            checkpoints = names("checkpoints"),
         )
     }
 
-    private fun parseHistoryItem(o: JSONObject): HistoryItem {
+    internal fun parseHistoryItem(o: JSONObject): HistoryItem {
         val images = o.optJSONArray("images")?.let { arr ->
             (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.let {
@@ -234,6 +263,13 @@ class ComfyClient {
         val p = o.optJSONObject("params")?.let {
             HistoryParams(
                 model = it.optString("model"),
+                profileId = it.optString("profileId"),
+                workflowId = it.optString("workflowId"),
+                artifact = it.optString("artifact"),
+                textEncoder = it.optString("textEncoder"),
+                vae = it.optString("vae"),
+                lora = if (it.isNull("lora")) null else it.optString("lora").ifBlank { null },
+                loraStrength = it.optDouble("loraStrength", 1.0).toFloat(),
                 positive = it.optString("positive"),
                 negative = it.optString("negative"),
                 seed = it.optLong("seed", 0L),
@@ -255,6 +291,27 @@ class ComfyClient {
     }
 
     companion object {
+        internal fun submissionBody(
+            graph: JSONObject,
+            clientId: String,
+            model: ResolvedModel,
+            lora: String?,
+            loraStrength: Float,
+        ): JSONObject {
+            val metadata = JSONObject()
+                .put("profileId", model.preset.id)
+                .put("workflowId", model.preset.workflowId)
+                .put("artifact", model.artifactName)
+                .put("textEncoder", model.textEncoder)
+                .put("vae", model.vae)
+                .put("lora", lora ?: "")
+                .put("loraStrength", loraStrength.toDouble())
+            return JSONObject()
+                .put("prompt", graph)
+                .put("client_id", clientId)
+                .put("extra_data", JSONObject().put("anima", metadata))
+        }
+
         fun viewUrl(baseUrl: String, ref: ImageRef): String {
             val base = baseUrl.trimEnd('/')
             fun enc(s: String) = URLEncoder.encode(s, "UTF-8")

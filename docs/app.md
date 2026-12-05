@@ -31,11 +31,13 @@
 
 ```
 data/
-  Models.kt         数据模型（Config/ModelPreset/ServerInfo/GenParams/JobState/FormState…）
-  ComfyClient.kt    网关客户端：health/info/prompt/queue/history/view + WebSocket
-  PromptBuilder.kt  ComfyUI API 节点图构造（契约 §5）、质量前缀拼装、种子处理
-  ConfigStore.kt    SharedPreferences：配对信息、表单、用户模板
-  Assets.kt         assets/models.json、tags.json、templates.json 读取（带兜底）
+  Models.kt         数据模型（ModelPreset/ModelSelection/ResolvedModel/GenParams/JobState…）
+  ModelCatalog.kt   版本化模型目录解析、具体权重匹配、依赖检查与 ModelResolver
+  WorkflowAdapters.kt WorkflowAdapter/Registry；anima-qwen-v1 构造 ComfyUI 节点图（契约 §5）
+  ComfyClient.kt    网关客户端：health/info/prompt/queue/history/view + WebSocket + 模型元数据
+  PromptBuilder.kt  质量前缀拼装与种子处理（通用工具）
+  ConfigStore.kt    SharedPreferences：配对信息、具体权重选择、表单、用户模板
+  Assets.kt         读取生成的 models.json 与 tags/templates；模型目录损坏时显式报错
   Pairing.kt        PAIR 行解析（url|token / 双行 / JSON）
   ImageLoader.kt    OkHttp 带 token 图片下载 + 字节缓存 + 缩采样
   LocalImageStore.kt 出图自动下载到 App 私有存储（不写相册）
@@ -60,7 +62,7 @@ colab/
   ColabApi.kt            assignments API：list / assign(GET xsrf→POST) / unassign / notebookHash
   JupyterKernelClient.kt runtime REST（create/delete kernel）+ Jupyter WebSocket execute（流式 stdout）
   GoogleAuth.kt          Google OAuth（PKCE + remote 授权码流程）+ token 自动刷新 + 本地存储
-  ColabSessionStore.kt   一键会话持久化（endpoint/kernel/proxy token/PAIR/选中的加速卡）
+  ColabSessionStore.kt   一键会话持久化（endpoint/kernel/proxy token/PAIR/加速卡/部署模型）
   ColabSessionManager.kt 状态机：复用或申请 T4/TPU → 建 kernel → 执行 assets/colab_deploy.py
                          → 解析 PAIR → 写入 ConfigStore → 4 分钟心跳保活 → 停止时 unassign
 ```
