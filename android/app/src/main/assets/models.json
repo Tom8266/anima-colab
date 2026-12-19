@@ -4,6 +4,10 @@
     {
       "id": "anima-qwen-v1",
       "display": "Anima UNET + Qwen 文本编码器"
+    },
+    {
+      "id": "moss-image-v1",
+      "display": "MOSS-Image + Qwen3.5 文本编码器 + FLUX.2 VAE"
     }
   ],
   "models": [
@@ -435,6 +439,79 @@
       }
     },
     {
+      "id": "moss-sft",
+      "display": "MOSS-Image SFT",
+      "desc": "5B 文生图模型，擅长中英文文字渲染与自然语言构图；支持直接粘贴 JSON Layout，25 步 / CFG 2.5",
+      "workflowId": "moss-image-v1",
+      "accelerators": [
+        "t4"
+      ],
+      "model": {
+        "kind": "unet",
+        "filename": "moss_image_sft_int8_convrot.safetensors",
+        "aliases": [
+          "moss_image_sft"
+        ]
+      },
+      "artifacts": [
+        {
+          "role": "model",
+          "kind": "unet",
+          "subdirectory": "diffusion_models",
+          "filename": "moss_image_sft_int8_convrot.safetensors",
+          "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095/diffusion_models/moss_image_sft_int8_convrot.safetensors",
+          "minBytes": 5413698958
+        },
+        {
+          "role": "textEncoder",
+          "kind": "textEncoder",
+          "subdirectory": "text_encoders",
+          "filename": "qwen3.5_9b_w4a8_gptq.safetensors",
+          "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+          "minBytes": 7343591088
+        },
+        {
+          "role": "vae",
+          "kind": "vae",
+          "subdirectory": "vae",
+          "filename": "flux2-vae_small.safetensors",
+          "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095/vae/flux2-vae_small.safetensors",
+          "minBytes": 249521340
+        }
+      ],
+      "defaults": {
+        "steps": 25,
+        "cfg": 2.5,
+        "sampler": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "sizes": [
+          [
+            1024,
+            1024
+          ],
+          [
+            1216,
+            832
+          ],
+          [
+            832,
+            1216
+          ]
+        ]
+      },
+      "promptPolicy": {
+        "qualityPositive": "",
+        "negativePreset": "moss",
+        "autoQuality": false,
+        "autoNegative": true
+      },
+      "capabilities": {
+        "negativePrompt": true,
+        "modelOnlyLora": false
+      }
+    },
+    {
       "id": "generic",
       "display": "通用 / 未知模型",
       "desc": "按 Anima UNET + Qwen 兼容工作流尝试；未识别权重使用保守参数",
@@ -489,6 +566,42 @@
       "capabilities": {
         "negativePrompt": true,
         "modelOnlyLora": true
+      }
+    }
+  ],
+  "chatModels": [
+    {
+      "id": "qwen3.8-27b",
+      "display": "Qwen3.8-27B",
+      "desc": "独立中文多轮聊天；UD-Q3_K_XL 量化，适合免费 T4，4K 上下文",
+      "runtime": "llama_cpp",
+      "recommended": true,
+      "accelerators": [
+        "t4"
+      ],
+      "model": {
+        "kind": "gguf",
+        "filename": "Qwen3.8-27B-UD-Q3_K_XL.gguf",
+        "aliases": []
+      },
+      "artifacts": [
+        {
+          "role": "model",
+          "kind": "gguf",
+          "root": "content",
+          "subdirectory": "models/llm",
+          "filename": "Qwen3.8-27B-UD-Q3_K_XL.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/Qwen3.8-27B-UD-Q3_K_XL.gguf",
+          "minBytes": 13146393504
+        }
+      ],
+      "defaults": {
+        "context": 4096,
+        "maxOutput": 1024,
+        "temperature": 1.0,
+        "topP": 0.95,
+        "topK": 20,
+        "minP": 0.0
       }
     }
   ]

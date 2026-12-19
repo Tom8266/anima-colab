@@ -29,6 +29,17 @@ class ColabProtocolTest {
         })
     }
 
+    @Test
+    fun deployPrefixIncludesChatTargetAndModel() {
+        val prefix = deployEnvironmentPrefix(
+            ColabAccelerator.T4,
+            setOf("qwen3.8-27b"),
+            DeploymentTarget.Chat,
+        )
+        assertTrue(prefix.contains("os.environ['ANIMA_DEPLOY_TARGET'] = 'chat'"))
+        assertTrue(prefix.contains("qwen3.8-27b"))
+    }
+
     // ---------------------------------------------------------- notebookHash
 
     @Test

@@ -34,6 +34,18 @@ class ComfyClientTest {
     }
 
     @Test
+    fun healthParsesIndependentChatReadiness() {
+        val health = client.parseHealth(JSONObject("""
+            {"ok":true,"comfy":false,"chat":true,"mode":"chat","target":"chat","status":"ready",
+             "queue":{"running":0,"pending":0},"device":"Tesla T4"}
+        """.trimIndent()))
+        assertEquals(true, health.chat)
+        assertEquals(false, health.comfy)
+        assertEquals("chat", health.mode)
+        assertEquals("ready", health.status)
+    }
+
+    @Test
     fun infoParsesCheckpointsAndStringOptions() {
         val info = client.parseInfo(JSONObject("""
             {"unets":[{"name":"base.safetensors"}],"checkpoints":[{"name":"model.ckpt"}],

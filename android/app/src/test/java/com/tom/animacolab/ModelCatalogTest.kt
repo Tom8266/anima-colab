@@ -44,11 +44,46 @@ class ModelCatalogTest {
     @Test
     fun generatedCatalogPreservesExistingProfiles() {
         val presets = realPresets
-        assertEquals(setOf("base", "aesthetic", "turbo", "kirazuri", "silvermoon", "2.9b", "generic"), presets.map { it.id }.toSet())
+        assertEquals(setOf("base", "aesthetic", "turbo", "kirazuri", "silvermoon", "2.9b", "moss-sft", "generic"), presets.map { it.id }.toSet())
         assertEquals("base", presets.single { it.recommended }.id)
         assertEquals(false, presets.first { it.id == "aesthetic" }.autoQuality)
         assertEquals("anima-qwen-v1", presets.first { it.id == "base" }.workflowId)
-        assertEquals(listOf("base"), presets.filter { it.downloadable }.map { it.id })
+        assertEquals(listOf("base", "moss-sft"), presets.filter { it.downloadable }.map { it.id })
+    }
+
+    @Test
+    fun mossWorkflowUsesOfficialLatentAndNegativeSkipLayer() {
+        val preset = realPresets.single { it.id == "moss-sft" }
+        val model = ResolvedModel(
+            preset,
+            preset.modelFile,
+            "unet",
+            "qwen3.5_9b_w4a8_gptq.safetensors",
+            "flux2-vae_small.safetensors",
+        )
+        val graph = WorkflowRegistry.build(model, GenParamsForTest.value)
+        assertEquals("moss_image", graph.getJSONObject("1").getJSONObject("inputs").getString("type"))
+        assertEquals("EmptyFlux2LatentImage", graph.getJSONObject("6").getString("class_type"))
+        val slg = graph.getJSONObject("10")
+        assertEquals("SkipLayerGuidanceDiTSimple", slg.getString("class_type"))
+        assertEquals("22", slg.getJSONObject("inputs").getString("single_layers"))
+        assertEquals(0.5, slg.getJSONObject("inputs").getDouble("end_percent"), 0.0001)
+        assertEquals(listOf("10", 0), graph.getJSONObject("7").getJSONObject("inputs").getJSONArray("model").let {
+            listOf(it.getString(0), it.getInt(1))
+        })
+    }
+
+    @Test
+    fun chatCatalogParsesIndependentRuntimeAndDefaults() {
+        val raw = Files.readString(Path.of("src/main/assets/models.json"))
+        val models = ModelCatalogParser.parseChatModels(raw)
+        val qwen = models.single { it.id == "qwen3.8-27b" }
+        assertEquals("llama_cpp", qwen.runtime)
+        assertEquals(4096, qwen.context)
+        assertEquals(1024, qwen.maxOutput)
+        assertEquals(listOf("t4"), qwen.accelerators)
+        assertEquals(13146393504L, qwen.artifacts.single().minBytes)
+        assertTrue(qwen.downloadable)
     }
 
     @Test

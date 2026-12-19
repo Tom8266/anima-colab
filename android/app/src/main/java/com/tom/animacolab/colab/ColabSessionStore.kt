@@ -49,6 +49,20 @@ class ColabSessionStore(context: Context) {
         get() = sp.getStringSet("model_ids", setOf("base"))?.toSet().orEmpty().ifEmpty { setOf("base") }
         set(value) = sp.edit().putStringSet("model_ids", value.toSet()).apply()
 
+    var deploymentTarget: String
+        get() = sp.getString("deployment_target", DeploymentTarget.Image.id).orEmpty()
+            .ifBlank { DeploymentTarget.Image.id }
+        set(value) = sp.edit().putString("deployment_target", value).apply()
+
+    var activeDeploymentTarget: String
+        get() = sp.getString("active_deployment_target", deploymentTarget).orEmpty()
+            .ifBlank { deploymentTarget }
+        set(value) = sp.edit().putString("active_deployment_target", value).apply()
+
+    var chatModelId: String
+        get() = sp.getString("chat_model_id", "qwen3.8-27b").orEmpty().ifBlank { "qwen3.8-27b" }
+        set(value) = sp.edit().putString("chat_model_id", value).apply()
+
     val hasSession: Boolean get() = endpoint.isNotBlank()
 
     val hasPair: Boolean get() = pairUrl.isNotBlank() && pairToken.isNotBlank()
@@ -56,13 +70,17 @@ class ColabSessionStore(context: Context) {
     fun existingPair(): Pairing.Pair? =
         if (hasPair) Pairing.Pair(pairUrl, pairToken) else null
 
-    /** 清空会话状态，保留下次启动使用的加速卡和模型选择。 */
+    /** 清空会话状态，保留下次启动使用的加速卡、目标和模型选择。 */
     fun clear() {
         val selected = accelerator
         val models = modelIds
+        val target = deploymentTarget
+        val chatModel = chatModelId
         sp.edit().clear()
             .putString("accelerator", selected)
             .putStringSet("model_ids", models)
+            .putString("deployment_target", target)
+            .putString("chat_model_id", chatModel)
             .apply()
     }
 }

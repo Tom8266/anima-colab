@@ -19,25 +19,41 @@ object ModelCatalogParser {
         return result
     }
 
+    fun parseChatModels(raw: String): List<ChatModelPreset> {
+        val models = JSONObject(raw).optJSONArray("chatModels") ?: return emptyList()
+        val result = (0 until models.length()).map { index ->
+            val item = models.optJSONObject(index) ?: throw IllegalArgumentException("聊天模型条目格式错误")
+            val defaults = item.optJSONObject("defaults") ?: throw IllegalArgumentException("聊天模型缺少 defaults")
+            ChatModelPreset(
+                id = item.optString("id"),
+                display = item.optString("display", item.optString("id")),
+                desc = item.optString("desc"),
+                runtime = item.optString("runtime"),
+                modelFile = item.optJSONObject("model")?.optString("filename").orEmpty(),
+                artifacts = parseArtifacts(item),
+                context = defaults.optInt("context", 4096),
+                maxOutput = defaults.optInt("maxOutput", 1024),
+                temperature = defaults.optDouble("temperature", 1.0),
+                topP = defaults.optDouble("topP", 0.95),
+                topK = defaults.optInt("topK", 20),
+                minP = defaults.optDouble("minP", 0.0),
+                recommended = item.optBoolean("recommended", false),
+                accelerators = item.optJSONArray("accelerators").stringList(),
+                deployable = item.optBoolean("deployable", true),
+            )
+        }
+        require(result.map { it.id }.all { it.isNotBlank() }) { "聊天模型 ID 不能为空" }
+        require(result.map { it.id }.distinct().size == result.size) { "聊天模型 ID 重复" }
+        require(result.isEmpty() || result.count { it.recommended } == 1) { "聊天模型必须且只能有一个推荐模型" }
+        return result
+    }
+
     private fun parsePreset(item: JSONObject): ModelPreset {
         val defaults = item.optJSONObject("defaults") ?: throw IllegalArgumentException("模型缺少 defaults")
         val policy = item.optJSONObject("promptPolicy") ?: JSONObject()
         val capabilities = item.optJSONObject("capabilities") ?: JSONObject()
         val model = item.optJSONObject("model") ?: JSONObject()
-        val artifacts = item.optJSONArray("artifacts")?.let { array ->
-            (0 until array.length()).mapNotNull { index ->
-                array.optJSONObject(index)?.let { artifact ->
-                    ModelArtifact(
-                        role = artifact.optString("role"),
-                        kind = artifact.optString("kind"),
-                        subdirectory = artifact.optString("subdirectory"),
-                        filename = artifact.optString("filename"),
-                        url = artifact.optString("url"),
-                        minBytes = artifact.optLong("minBytes"),
-                    )
-                }
-            }
-        }.orEmpty()
+        val artifacts = parseArtifacts(item)
         return ModelPreset(
             id = item.optString("id"),
             match = model.optJSONArray("aliases").stringList(),
@@ -66,6 +82,22 @@ object ModelCatalogParser {
             deployable = item.optBoolean("deployable", true),
         )
     }
+
+    private fun parseArtifacts(item: JSONObject): List<ModelArtifact> =
+        item.optJSONArray("artifacts")?.let { array ->
+            (0 until array.length()).mapNotNull { index ->
+                array.optJSONObject(index)?.let { artifact ->
+                    ModelArtifact(
+                        role = artifact.optString("role"),
+                        kind = artifact.optString("kind"),
+                        subdirectory = artifact.optString("subdirectory"),
+                        filename = artifact.optString("filename"),
+                        url = artifact.optString("url"),
+                        minBytes = artifact.optLong("minBytes"),
+                    )
+                }
+            }
+        }.orEmpty()
 
     private fun JSONArray?.stringList(): List<String> =
         if (this == null) emptyList() else (0 until length()).mapNotNull { index ->

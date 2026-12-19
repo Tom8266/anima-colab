@@ -7,7 +7,8 @@
 就能让手机 App 以「已连接 T4、图库 6 张图」的状态跑起来。
 
 用法：
-    python3 scripts/mock_gateway.py                    # 监听 127.0.0.1:8091
+    python3 scripts/mock_gateway.py                    # 监听 127.0.0.1:8091，生图模式
+    python3 scripts/mock_gateway.py --mode chat        # Qwen 聊天 + SSE
     python3 scripts/mock_gateway.py --port 8091 --verbose
     python3 scripts/mock_gateway.py --fixtures outputs # 指定真图目录（默认 outputs/）
 
@@ -15,7 +16,7 @@
     adb reverse tcp:8091 tcp:8091
 
 实现端点（契约 §4）：
-    GET  /anima/v1/health         T4 / 14.6G / comfy=true；带 token 时队列真实统计
+    GET  /anima/v1/health         T4 / 14.6G / image 或 chat 模式；带 token 时队列真实统计
     GET  /anima/v1/info           unets/loras/vaes/text_encoders/samplers/schedulers/defaults
     POST /prompt                  （兼容 /anima/v1/prompt）返回 prompt_id 并异步「生成」完成
     GET  /anima/v1/queue          running/pending（跑模拟生成时 running 非空）
@@ -23,6 +24,7 @@
     POST /anima/v1/interrupt      中断当前模拟生成
     GET  /anima/v1/history        6 条预置记录 + 本次提交的记录（按 created 倒序）
     GET  /anima/v1/history/<id>   单条
+    POST /anima/v1/chat/completions 模拟 Qwen 中文 SSE 流式回复（--mode chat）
     GET  /view?filename=…         真实 PNG 字节（outputs/*.png；找不到时用内置渐变 PNG 兜底）
     WS   /ws?clientId=…           模拟 ComfyUI 事件流：status / execution_start / progress /
                                   executing / executed / execution_success；会回应 ping（pong）
@@ -52,7 +54,7 @@ import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-GATEWAY_VERSION = "0.1.0-mock"
+GATEWAY_VERSION = "0.2.0-mock"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 # 与真实网关 / ComfyUI 对齐的 GPU 信息（契约 §4 health）
@@ -118,11 +120,15 @@ INFO_PAYLOAD = {
         {"name": "anima-base-v1.0.safetensors", "size_gb": 3.9},
         {"name": "anima-aesthetic-v1.1.safetensors", "size_gb": 3.9},
         {"name": "community-anima-custom.safetensors", "size_gb": 3.9},
+        {"name": "moss_image_sft_int8_convrot.safetensors", "size_gb": 5.0},
     ],
     "checkpoints": [],
     "loras": [],
-    "vaes": [{"name": "qwen_image_vae.safetensors"}],
-    "text_encoders": [{"name": "qwen_3_06b_base.safetensors"}],
+    "vaes": [{"name": "qwen_image_vae.safetensors"}, {"name": "flux2-vae_small.safetensors"}],
+    "text_encoders": [
+        {"name": "qwen_3_06b_base.safetensors"},
+        {"name": "qwen3.5_9b_w4a8_gptq.safetensors"},
+    ],
     "samplers": ["er_sde", "euler", "dpmpp_2m"],
     "schedulers": ["simple", "karras", "normal"],
     "defaults": {
@@ -268,10 +274,11 @@ class MockWebSocket:
 # ---------------------------------------------------------------- state
 
 class MockState:
-    def __init__(self, fixtures, sim_seconds=6.0):
+    def __init__(self, fixtures, sim_seconds=6.0, mode="image"):
         self.lock = threading.Lock()
         self.fixtures = fixtures  # [(name, bytes), ...]
         self.sim_seconds = float(sim_seconds)
+        self.mode = mode
         self.sockets = []         # [MockWebSocket]
         self.history = []         # [item dict]（新→旧）
         self.prompts = {}         # pid -> item
@@ -338,7 +345,11 @@ class MockState:
             running = self.running
         payload = {
             "ok": True,
-            "comfy": True,
+            "comfy": self.mode == "image",
+            "chat": self.mode == "chat",
+            "mode": self.mode,
+            "target": self.mode,
+            "status": "ready",
             "gateway": GATEWAY_VERSION,
             "queue": {"running": running, "pending": 0},
             "device": DEVICE,
@@ -625,10 +636,13 @@ class MockHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "items": len(self.state.history)})
             return
         if not self._authed():
+            self._read_body()
             self._err(401, "unauthorized")
             return
         raw = self._read_body()
-        if path in ("/prompt", "/anima/v1/prompt"):
+        if path == "/anima/v1/chat/completions":
+            self._handle_chat()
+        elif path in ("/prompt", "/anima/v1/prompt"):
             try:
                 body = json.loads(raw.decode("utf-8") or "{}")
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -647,6 +661,33 @@ class MockHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
         else:
             self._err(404, "not_found")
+
+    def _handle_chat(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        deltas = [
+            {"reasoning_content": "理解用户的问题并组织回答。"},
+            {"content": "你好！我是 Qwen3.8。"},
+            {"content": "我可以陪你讨论文案、学习、编程和日常问题。"},
+            {"content": "这段回复通过 SSE 分块发送，用来验证手机的流式聊天、停止和本地保存。"},
+        ]
+        try:
+            for delta in deltas:
+                event = "data: " + json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False) + "\n\n"
+                data = event.encode("utf-8")
+                self.wfile.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+                self.wfile.flush()
+                time.sleep(0.04)
+            data = b"data: [DONE]\n\n"
+            self.wfile.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        self.close_connection = True
 
     # ---- WebSocket upgrade ----
     def _handle_ws(self):
@@ -688,10 +729,12 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true", help="打印每个请求")
     parser.add_argument("--sim-seconds", type=float, default=6.0,
                         help="模拟生成耗时秒数（默认 6，便于截「生成中」进度卡）")
+    parser.add_argument("--mode", choices=("image", "chat"), default="image",
+                        help="模拟当前推理模式（默认 image）")
     args = parser.parse_args(argv)
 
     fixtures = load_fixtures(os.path.abspath(args.fixtures))
-    state = MockState(fixtures, sim_seconds=args.sim_seconds)
+    state = MockState(fixtures, sim_seconds=args.sim_seconds, mode=args.mode)
     server = ThreadingHTTPServer((args.host, args.port), MockHandler)
     server.daemon_threads = True
     server.mock_state = state  # type: ignore[attr-defined]

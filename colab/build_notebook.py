@@ -20,7 +20,7 @@ validate_asset_references(catalog, templates_asset)
 catalog_source = (ROOT / "colab" / "model_catalog.py").read_text(encoding="utf-8")
 assert "'''" not in catalog_source, "model_catalog.py must not contain triple single quotes"
 
-MD_INTRO = r"""# Anima on Colab T4 / TPU v5e1（手机独立方案服务端）
+MD_INTRO = r"""# Anima / MOSS / Qwen on Colab（手机独立方案服务端）
 
 一键在 **免费 Colab** 上部署：ComfyUI + 按需选择的模型及依赖 + token 鉴权网关 + Cloudflare 快速隧道。
 支持两种运行时：
@@ -45,8 +45,9 @@ PAIR: https://xxxx-xxxx.trycloudflare.com|<随机 token>
 
 ## 说明
 
-- 默认下载 `anima-base-v1.0` + Qwen3 文本编码器 + Qwen VAE；App 可在启动前选择其他具有完整下载配置的模型，共享依赖不会重复下载。
-- 笔记本可重复运行（幂等）：已存在的 ComfyUI / 模型 / 隧道 / token 都会复用，不重复下载。
+- 默认下载 `anima-base-v1.0` + Qwen3 文本编码器 + Qwen VAE；App 可在启动前选择 MOSS-Image-SFT（T4）或其他具有完整下载配置的模型，共享依赖不会重复下载。
+- 独立聊天：设置 `ANIMA_DEPLOY_TARGET=chat` 时部署 Qwen3.8-27B UD-Q3_K_XL + llama.cpp（仅 T4，约 13.1GB）；生图与聊天互斥切换，模型缓存和 PAIR 复用。备用 notebook 默认 `image`。
+- 笔记本可重复运行（幂等）：已存在的 ComfyUI / llama.cpp / 模型 / 隧道 / token 都会复用，不重复下载。
 - 下载中途断掉也安全：`.part` 文件会续传，重跑对应 cell 即可。
 - **TPU 模式**：部署脚本会给 ComfyUI 打 11 处 TPU 设备补丁，并固定到验证过的版本
   `v0.46.2`；Jupyter kernel 不能 import torch（会占住 TPU），请从新打开的 notebook 直接 Run all。
@@ -68,6 +69,9 @@ MD_STEPS = r"""## 部署步骤（全部运行即可，无需改代码）
 
 **TPU 三条硬约束**：① TPU 只归一个进程，kernel 里不能 import torch；
 ② 精度只能用 bf16，不能用 `--force-fp16`；③ 换分辨率会触发重新编译，首图明显慢。
+
+**聊天模式**：`ANIMA_DEPLOY_TARGET=chat` 时步骤 2 改为编译 llama.cpp、下载 Qwen GGUF 并启动聊天；
+仅支持 T4。App 一键模式会自动注入目标，备用 notebook 可在公共配置 cell 修改目标。
 
 最后的「保活」cell 会一直循环打印心跳，这是正常的——它让免费会话不被判定闲置。
 """
@@ -91,17 +95,23 @@ from pathlib import Path
 CONTENT = Path("/content")
 COMFY = CONTENT / "ComfyUI"
 COMFY_URL = "http://127.0.0.1:8188"
+LLAMA = CONTENT / "llama.cpp"
+LLAMA_SERVER = LLAMA / "build" / "bin" / "llama-server"
+LLAMA_URL = "http://127.0.0.1:8000"
+LLAMA_LOG = CONTENT / "llama.log"
+LLAMA_CPP_TAG = "b10430"
 GATEWAY_URL = "http://127.0.0.1:8081"
 TOKEN_FILE = CONTENT / "anima_token.txt"
 PAIR_FILE = CONTENT / "anima_pair.txt"
+RUNTIME_STATE = CONTENT / "anima_runtime.json"
 COMFY_LOG = CONTENT / "comfy.log"
 GATEWAY_LOG = CONTENT / "gateway.log"
 TUNNEL_LOG = CONTENT / "cloudflared.log"
 CLOUDFLARED = CONTENT / "cloudflared"
 GATEWAY_PY = CONTENT / "anima_gateway.py"
 
-# TPU 设备补丁的锚点按这个版本验证；TPU 模式固定使用它，避免上游改代码后补丁打歪。
-# 升级 ComfyUI 前先重测 11 处补丁（复现命令见 colab/README.md）。
+# 同一版本同时覆盖 Anima 与 MOSS 原生节点；TPU 还需重测 11 处设备补丁。
+COMFY_T4_TAG = "v0.46.2"
 COMFY_TPU_TAG = "v0.46.2"
 
 CLOUDFLARED_URL = (
@@ -200,10 +210,38 @@ def kill_matching(pattern):
     log("结束旧进程: %s (%s)" % (pattern, " ".join(pids)))
     subprocess.run(["kill", "-9"] + pids, check=False)
     time.sleep(1)
+
+
+def write_runtime_state(status):
+    payload = {
+        "target": REQUESTED_TARGET,
+        "status": status,
+        "models": REQUESTED_MODEL_IDS,
+        "updatedAt": int(time.time()),
+    }
+    temporary = RUNTIME_STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, RUNTIME_STATE)
+
+
+def artifact_destination(artifact):
+    root = CONTENT if artifact.get("root") == "content" else COMFY / "models"
+    return root / artifact["subdirectory"] / artifact["filename"]
+
+
+def free_vram_gb():
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15,
+        )
+        return float(proc.stdout.strip().splitlines()[0]) / 1024.0
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return 0.0
 '''
 CODE_HELPERS += "\n" + catalog_source
 CODE_HELPERS += "\nMODEL_CATALOG = " + repr(catalog) + "\n"
-CODE_HELPERS += '''\nREQUESTED_MODEL_IDS = json.loads(os.environ.get("ANIMA_MODEL_IDS", "[\\"base\\"]"))\n'''
+CODE_HELPERS += '''\nREQUESTED_TARGET = os.environ.get("ANIMA_DEPLOY_TARGET", "image").strip().lower()\nif REQUESTED_TARGET not in TARGETS:\n    raise RuntimeError("ANIMA_DEPLOY_TARGET 只能是 image / chat，实际：%r" % REQUESTED_TARGET)\nDEFAULT_MODEL_IDS = "[\\"base\\"]" if REQUESTED_TARGET == "image" else "[\\"qwen3.8-27b\\"]"\nREQUESTED_MODEL_IDS = json.loads(os.environ.get("ANIMA_MODEL_IDS", DEFAULT_MODEL_IDS))\n'''
 
 CODE_ENV = r'''# =============================================================================
 # 步骤 1/4：环境检查（T4 GPU 或 TPU v5e1）
@@ -288,6 +326,7 @@ def detect_accelerator():
 
 
 ACCELERATOR, DEVICE_LABEL, VRAM_GB = detect_accelerator()
+COMFY_REF = COMFY_TPU_TAG if ACCELERATOR == "tpu" else COMFY_T4_TAG
 if ACCELERATOR == "tpu":
     log("设备: %s（bf16；TPU 只归一个进程）" % DEVICE_LABEL)
     if _kernel_has_libtpu():
@@ -300,10 +339,14 @@ else:
     if "T4" not in DEVICE_LABEL:
         log("提示: T4 是验证过的档位；其它 GPU 用 fp16 通常也能跑。")
 
-MODELS = select_artifacts(MODEL_CATALOG, REQUESTED_MODEL_IDS, ACCELERATOR)
+if REQUESTED_TARGET == "chat" and len(REQUESTED_MODEL_IDS) != 1:
+    raise RuntimeError("聊天模式每次只能启动一个模型")
+MODELS = select_artifacts(MODEL_CATALOG, REQUESTED_MODEL_IDS, ACCELERATOR, REQUESTED_TARGET)
 MODEL_BYTES = sum(item["minBytes"] for item in MODELS)
-REQUIRED_DISK = max(12 * 1024 ** 3, MODEL_BYTES + 6 * 1024 ** 3)
-log("部署模型: %s" % ", ".join(REQUESTED_MODEL_IDS))
+RUNTIME_RESERVE = 8 * 1024 ** 3 if REQUESTED_TARGET == "chat" else 6 * 1024 ** 3
+REQUIRED_DISK = max(12 * 1024 ** 3, MODEL_BYTES + RUNTIME_RESERVE)
+write_runtime_state("switching")
+log("部署目标: %s；模型: %s" % (REQUESTED_TARGET, ", ".join(REQUESTED_MODEL_IDS)))
 usage = shutil.disk_usage(CONTENT)
 log("磁盘 /content: 共 %.1f GB，可用 %.1f GB" % (usage.total / 1024 ** 3, usage.free / 1024 ** 3))
 if usage.free < REQUIRED_DISK:
@@ -332,43 +375,39 @@ def _comfy_version():
     return match.group(1) if match else ""
 
 
-TPU_REF_MARKER = COMFY / ".anima_tpu_ref"
+COMFY_REF_MARKER = COMFY / ".anima_comfy_ref"
 
 
-def _checkout_tpu_ref():
-    wanted = COMFY_TPU_TAG.lstrip("v")
+def _checkout_comfy_ref():
+    wanted = COMFY_REF.lstrip("v")
     current = _comfy_version()
     marker = ""
     try:
-        marker = TPU_REF_MARKER.read_text(encoding="utf-8").strip()
+        marker = COMFY_REF_MARKER.read_text(encoding="utf-8").strip()
     except OSError:
         pass
-    if current == wanted and marker == COMFY_TPU_TAG:
-        log("ComfyUI 已固定在 TPU 验证版本 %s" % COMFY_TPU_TAG)
+    if current == wanted and marker == COMFY_REF:
+        log("ComfyUI 已固定在验证版本 %s" % COMFY_REF)
         return
-    log("TPU 模式固定使用 ComfyUI %s（当前 %s），切换中…"
-        % (COMFY_TPU_TAG, current or "未知"))
+    log("固定使用 ComfyUI %s（当前 %s），切换中…" % (COMFY_REF, current or "未知"))
     run(["git", "-C", str(COMFY), "fetch", "--depth", "1",
-         "origin", "tag", COMFY_TPU_TAG], timeout=300)
-    run(["git", "-C", str(COMFY), "checkout", "-f", COMFY_TPU_TAG], timeout=120)
-    TPU_REF_MARKER.write_text(COMFY_TPU_TAG, encoding="utf-8")
-    log("ComfyUI 已切换到 %s" % COMFY_TPU_TAG)
+         "origin", "tag", COMFY_REF], timeout=300)
+    run(["git", "-C", str(COMFY), "checkout", "-f", COMFY_REF], timeout=120)
+    COMFY_REF_MARKER.write_text(COMFY_REF, encoding="utf-8")
+    log("ComfyUI 已切换到 %s" % COMFY_REF)
 
 
 if (COMFY / "main.py").exists():
     log("ComfyUI 已存在，跳过 git clone: %s" % COMFY)
-    if ACCELERATOR == "tpu":
-        _checkout_tpu_ref()
+    _checkout_comfy_ref()
 else:
     if COMFY.exists():
         shutil.rmtree(COMFY, ignore_errors=True)
     last_error = None
     for attempt in range(1, 4):
         try:
-            command = ["git", "clone", "--depth", "1"]
-            if ACCELERATOR == "tpu":
-                command += ["--branch", COMFY_TPU_TAG]
-            command += ["https://github.com/comfyanonymous/ComfyUI.git", str(COMFY)]
+            command = ["git", "clone", "--depth", "1", "--branch", COMFY_REF,
+                       "https://github.com/comfyanonymous/ComfyUI.git", str(COMFY)]
             run(command, timeout=600)
             last_error = None
             break
@@ -382,8 +421,7 @@ else:
             "git clone 连续 3 次失败（Colab 访问 GitHub 异常）。稍后重跑本 cell 即可：%r"
             % (last_error,)
         )
-    if ACCELERATOR == "tpu":
-        TPU_REF_MARKER.write_text(COMFY_TPU_TAG, encoding="utf-8")
+    COMFY_REF_MARKER.write_text(COMFY_REF, encoding="utf-8")
     log("ComfyUI 克隆完成")
 
 
@@ -408,9 +446,7 @@ deps_marker = COMFY / (".anima_deps_ok_tpu" if ACCELERATOR == "tpu" else ".anima
 marker_value = ""
 if deps_marker.exists():
     marker_value = deps_marker.read_text(encoding="utf-8", errors="replace").strip()
-deps_ready = deps_marker.exists() and (
-    ACCELERATOR != "tpu" or marker_value == COMFY_TPU_TAG
-)
+deps_ready = deps_marker.exists() and marker_value == COMFY_REF
 if deps_ready:
     log("Python 依赖已装过，跳过 pip install")
 else:
@@ -425,8 +461,7 @@ else:
          "-r", str(requirements)],
         timeout=1200,
     )
-    deps_marker.write_text(COMFY_TPU_TAG if ACCELERATOR == "tpu" else "ok",
-                           encoding="utf-8")
+    deps_marker.write_text(COMFY_REF, encoding="utf-8")
     log("依赖安装完成")
 
 try:
@@ -494,7 +529,7 @@ def download(url, dest, min_bytes, retries=3):
 for artifact in MODELS:
     download(
         artifact["url"],
-        COMFY / "models" / artifact["subdirectory"] / artifact["filename"],
+        artifact_destination(artifact),
         artifact["minBytes"],
     )
 log("所选模型的 %d 个文件全部就绪" % len(MODELS))
@@ -664,6 +699,7 @@ def comfy_mismatch():
     return "tpu" in current
 
 
+kill_matching("llama-server")
 if comfy_ready() and not comfy_mismatch():
     log("ComfyUI 已在运行，跳过启动")
 else:
@@ -709,7 +745,131 @@ try:
         log("ComfyUI 计算设备: %s" % devices[0].get("name"))
 except Exception as exc:
     log("读取 /system_stats 失败（不影响出图）: %r" % (exc,))
+
+if "moss-sft" in REQUESTED_MODEL_IDS:
+    object_info = http_json(COMFY_URL + "/object_info", timeout=30)
+    required_nodes = {"CLIPLoader", "UNETLoader", "VAELoader", "EmptyFlux2LatentImage",
+                      "SkipLayerGuidanceDiTSimple", "KSampler"}
+    missing_nodes = sorted(required_nodes - set(object_info))
+    if missing_nodes:
+        raise RuntimeError(
+            "当前 ComfyUI 缺少 MOSS 原生节点：%s。请重新部署到验证版本 %s。"
+            % (", ".join(missing_nodes), COMFY_REF)
+        )
+    log("MOSS 原生节点检查通过")
+write_runtime_state("ready")
 '''
+
+CODE_CHAT = r'''# =============================================================================
+# 聊天模式：编译 llama.cpp + 启动 Qwen3.8（T4 CUDA，按需切换）
+# =============================================================================
+LLAMA_TAG_MARKER = CONTENT / ".anima_llama_cpp_tag"
+
+
+def install_llama_cpp():
+    installed_tag = ""
+    if LLAMA_TAG_MARKER.exists():
+        installed_tag = LLAMA_TAG_MARKER.read_text(encoding="utf-8").strip()
+    if LLAMA_SERVER.exists() and installed_tag == LLAMA_CPP_TAG:
+        log("llama.cpp 已就绪: %s" % LLAMA_CPP_TAG)
+        return
+    if not (LLAMA / ".git").exists():
+        if LLAMA.exists():
+            shutil.rmtree(LLAMA, ignore_errors=True)
+        run(["git", "clone", "--depth", "1", "--branch", LLAMA_CPP_TAG,
+             "https://github.com/ggml-org/llama.cpp.git", str(LLAMA)], timeout=600)
+    else:
+        run(["git", "-C", str(LLAMA), "fetch", "--depth", "1",
+             "origin", "tag", LLAMA_CPP_TAG], timeout=300)
+    run(["git", "-C", str(LLAMA), "checkout", "-f", LLAMA_CPP_TAG], timeout=120)
+    log("编译 llama.cpp %s（T4 / sm_75，首次约需数分钟）..." % LLAMA_CPP_TAG)
+    run([
+        "cmake", "-S", str(LLAMA), "-B", str(LLAMA / "build"),
+        "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75",
+        "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_BUILD_TESTS=OFF",
+        "-DLLAMA_BUILD_EXAMPLES=OFF",
+    ], timeout=600)
+    run(["cmake", "--build", str(LLAMA / "build"), "--config", "Release",
+         "--target", "llama-server", "-j2"], timeout=1800)
+    if not LLAMA_SERVER.exists():
+        raise RuntimeError("llama.cpp 编译结束但未找到 llama-server，请查看上方构建日志")
+    LLAMA_TAG_MARKER.write_text(LLAMA_CPP_TAG, encoding="utf-8")
+    log("llama.cpp 编译完成")
+
+
+def llama_ready():
+    return http_status(LLAMA_URL + "/health", timeout=3.0) == 200
+
+
+def start_llama_with_fallback(model_path, defaults):
+    free_gb = free_vram_gb()
+    if free_gb >= 13.0:
+        candidates = [999, 48, 32, 24, 16]
+    elif free_gb >= 9.0:
+        candidates = [48, 32, 24, 16, 8]
+    else:
+        candidates = [32, 24, 16, 8, 0]
+    log("当前空闲显存约 %.1f GB；GPU 分层候选: %s" % (free_gb, candidates))
+    last_log = ""
+    for layers in candidates:
+        kill_matching("llama-server")
+        command = [
+            str(LLAMA_SERVER),
+            "--model", str(model_path),
+            "--alias", "qwen3.8-27b",
+            "--host", "127.0.0.1", "--port", "8000",
+            "--n-gpu-layers", str(layers),
+            "--ctx-size", str(defaults["context"]),
+            "--parallel", "1",
+            "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+            "--flash-attn", "on", "--jinja",
+            "--temp", str(defaults["temperature"]),
+            "--top-p", str(defaults["topP"]),
+            "--top-k", str(defaults["topK"]),
+            "--min-p", str(defaults["minP"]),
+        ]
+        log("启动 Qwen3.8（GPU layers=%s，日志 %s）" % (layers, LLAMA_LOG))
+        with open(LLAMA_LOG, "ab") as log_handle:
+            proc = subprocess.Popen(
+                command, stdout=log_handle, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if llama_ready():
+                log("Qwen3.8 聊天服务已就绪: %s" % LLAMA_URL)
+                write_runtime_state("ready")
+                return
+            if proc.poll() is not None:
+                last_log = tail(LLAMA_LOG, 50)
+                lower = last_log.lower()
+                if any(marker in lower for marker in (
+                    "out of memory", "failed to allocate", "cudamalloc", "cuda error",
+                )):
+                    log("GPU layers=%s 显存不足，减少分层后重试" % layers)
+                    break
+                print(last_log)
+                raise RuntimeError("llama-server 启动失败（见上方日志）")
+            time.sleep(3)
+        else:
+            kill_matching("llama-server")
+            print(tail(LLAMA_LOG, 50))
+            raise RuntimeError("Qwen3.8 启动超时；模型可能仍在加载，请查看 llama.log 后重试")
+    print(last_log)
+    raise RuntimeError("所有 GPU 分层档位均未启动成功；请重启会话释放显存后重试")
+
+
+kill_matching("main.py --listen")
+try:
+    import aiohttp
+except ImportError:
+    run([sys.executable, "-m", "pip", "install", "-q", "--no-input", "aiohttp"], timeout=300)
+install_llama_cpp()
+chat_profile = model_by_id(MODEL_CATALOG, REQUESTED_MODEL_IDS[0], "chat")
+chat_artifact = next(item for item in chat_profile["artifacts"] if item["role"] == "model")
+start_llama_with_fallback(artifact_destination(chat_artifact), chat_profile["defaults"])
+'''
+
 
 CODE_GATEWAY_HEAD = r'''# =============================================================================
 # 步骤 3/4：写入网关并启动（随机 token 鉴权，只暴露 App 需要的接口）
@@ -741,7 +901,10 @@ log("token 已就绪（%d 字符，保存在 %s，不打印）" % (len(token), T
 def gateway_ready():
     try:
         payload = http_json(GATEWAY_URL + "/anima/v1/health", token=token, timeout=4.0)
-        return payload.get("comfy") is True
+        ready_field = "chat" if REQUESTED_TARGET == "chat" else "comfy"
+        return (payload.get(ready_field) is True
+                and payload.get("mode") == REQUESTED_TARGET
+                and payload.get("status") == "ready")
     except Exception:
         return False
 
@@ -761,7 +924,8 @@ else:
     gateway_env["ANIMA_DEVICE_LABEL"] = DEVICE_LABEL
     subprocess.Popen(
         [sys.executable, str(GATEWAY_PY), "--token", token, "--port", "8081",
-         "--comfy", COMFY_URL, "--comfy-root", str(COMFY)],
+         "--comfy", COMFY_URL, "--comfy-root", str(COMFY),
+         "--llama", LLAMA_URL, "--runtime-state", str(RUNTIME_STATE)],
         stdout=log_handle,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -828,7 +992,9 @@ def tunnel_url():
 def public_ready(url):
     try:
         payload = http_json(url + "/anima/v1/health", token=token, timeout=8.0)
-        return payload.get("ok") is True
+        ready_field = "chat" if REQUESTED_TARGET == "chat" else "comfy"
+        return (payload.get("ok") is True and payload.get(ready_field) is True
+                and payload.get("mode") == REQUESTED_TARGET)
     except Exception:
         return False
 
@@ -898,7 +1064,8 @@ os.chmod(PAIR_FILE, 0o600)
 
 print("")
 print("=" * 72)
-print("  ✅ Anima Colab 服务端已就绪（%s + ComfyUI + 网关 + Cloudflare 隧道）" % DEVICE_LABEL)
+print("  ✅ Anima Colab 服务端已就绪（%s + %s + 网关 + Cloudflare 隧道）"
+      % (DEVICE_LABEL, "Qwen3.8 聊天" if REQUESTED_TARGET == "chat" else "ComfyUI 生图"))
 print("=" * 72)
 print("")
 print("PAIR: " + pair)
@@ -906,8 +1073,13 @@ print("")
 print("手机端操作：")
 print("  1. 打开 Anima App → 右上角设置 → 「粘贴配对信息」")
 print("  2. 粘贴上面整行（从 PAIR: 到 token 结尾）→ 保存")
-print("  3. 点「测试连接」，显示在线后回主页输入提示词生成")
-if ACCELERATOR == "tpu":
+if REQUESTED_TARGET == "chat":
+    print("  3. 点「测试连接」，显示在线后打开底部「聊天」")
+else:
+    print("  3. 点「测试连接」，显示在线后回主页输入提示词生成")
+if REQUESTED_TARGET == "chat":
+    print("  4. 打开 App 底部「聊天」即可开始多轮对话")
+elif ACCELERATOR == "tpu":
     print("  4. 首张图会先编译约 1 分钟；之后 1024x1024 / 30 步约 36 秒")
 else:
     print("  4. base 1024x1024 / 30 步约需 65-90 秒")
@@ -935,17 +1107,21 @@ else:
 print("=" * 72)
 
 token_now = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.exists() else ""
+health = {}
 try:
     health = http_json(GATEWAY_URL + "/anima/v1/health", token=token_now, timeout=8)
     print("本地网关: " + json.dumps(health, ensure_ascii=False))
     print("计算设备: %s" % health.get("device"))
 except Exception as exc:
     print("本地网关不可用: %r（重跑前面的部署 cell）" % (exc,))
-try:
-    info = http_json(GATEWAY_URL + "/anima/v1/info", token=token_now, timeout=30)
-    print("已装 unet: " + ", ".join(item["name"] for item in info.get("unets", [])))
-except Exception as exc:
-    print("/info 读取失败: %r" % (exc,))
+if health.get("comfy"):
+    try:
+        info = http_json(GATEWAY_URL + "/anima/v1/info", token=token_now, timeout=30)
+        print("已装 unet: " + ", ".join(item["name"] for item in info.get("unets", [])))
+    except Exception as exc:
+        print("/info 读取失败: %r" % (exc,))
+elif health.get("chat"):
+    print("Qwen 聊天服务: 已就绪")
 if PAIR_FILE.exists():
     public_url = PAIR_FILE.read_text(encoding="utf-8").strip().split("|")[0]
     print("公网健康: HTTP %s" % http_status(public_url + "/anima/v1/health",
@@ -965,6 +1141,15 @@ while True:
           % datetime.now().strftime("%H:%M:%S"), flush=True)
 '''
 
+def _only_target(target, source):
+    compile(source, "colab/%s-cell.py" % target, "exec")
+    return 'if REQUESTED_TARGET == "%s":\n    exec(%r, globals())\n' % (target, source)
+
+
+CODE_CLONE = _only_target("image", CODE_CLONE)
+CODE_COMFY = _only_target("image", CODE_COMFY)
+CODE_CHAT = _only_target("chat", CODE_CHAT)
+
 cells = [
     {"type": "markdown", "source": MD_INTRO},
     {"type": "markdown", "source": MD_STEPS},
@@ -973,6 +1158,7 @@ cells = [
     {"type": "code", "source": CODE_CLONE},
     {"type": "code", "source": CODE_MODELS},
     {"type": "code", "source": CODE_COMFY},
+    {"type": "code", "source": CODE_CHAT},
     {"type": "code", "source": CODE_GATEWAY},
     {"type": "code", "source": CODE_TUNNEL},
     {"type": "code", "source": CODE_STATUS},
@@ -1011,33 +1197,27 @@ print("wrote %s (%d cells, %d bytes)" % (OUT, len(cells), OUT.stat().st_size))
 # to a Colab kernel. Self-contained: the gateway source is already inlined.
 # ---------------------------------------------------------------------------
 deploy_header = '''#!/usr/bin/env python3
-"""Anima Colab T4 / TPU one-file deployment script (runs inside the Colab kernel).
+"""Anima Colab dual-mode one-file deployment script (runs inside the Colab kernel).
 
-Self-contained: installs ComfyUI + the selected model profiles and dependencies,
-starts the token-auth gateway and a Cloudflare quick tunnel, then prints
+Self-contained: downloads the selected artifacts, starts ComfyUI for image mode
+or llama.cpp for chat mode, then starts the token gateway and Cloudflare tunnel.
 
     PAIR: https://<random>.trycloudflare.com|<token>
 
-Accelerator:
-    auto-detected (T4 via nvidia-smi, TPU via torch_tpu / TPU env vars).
-    The App sets ANIMA_ACCELERATOR=t4|tpu and ANIMA_MODEL_IDS before sending this
-    file. A mismatched runtime, unknown model or missing download URL fails fast.
-    TPU mode pins ComfyUI to the tag its 11 device patches are verified against,
-    skips torch/torchvision/torchaudio in requirements, and starts with
-    --bf16-unet instead of --force-fp16.
+The App injects ANIMA_ACCELERATOR=t4|tpu, ANIMA_DEPLOY_TARGET=image|chat and
+ANIMA_MODEL_IDS. Image mode defaults to base and supports T4/TPU; chat mode runs
+Qwen3.8-27B GGUF on T4. Runtime and model incompatibilities fail before download.
+The two inference services are switched in place while model caches and PAIR are
+reused. Re-running is idempotent and resumes partial downloads.
 
 How the App uses it:
     POST /api/kernels -> WS /api/kernels/<id>/channels -> execute_request with
     this file's source -> stream stdout -> regex the "PAIR:" line.
-    (See colab/phone_bootstrap.py for a working reference implementation.)
-
-Idempotent: re-running reuses /content, running processes and the existing
-tunnel/token, so the printed PAIR stays the same.
 """
 '''
 deploy_bodies = [
     cell["source"].rstrip()
-    for cell in cells[2:9]
+    for cell in cells[2:10]
     if cell["type"] == "code"
 ]
 deploy_text = deploy_header + "\n" + "\n\n".join(deploy_bodies) + "\n"

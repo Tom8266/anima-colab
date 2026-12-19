@@ -3,8 +3,9 @@
 [![CI](https://github.com/Tom8266/anima-colab/actions/workflows/ci.yml/badge.svg)](https://github.com/Tom8266/anima-colab/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-手机 App（Kotlin + Jetpack Compose）通过 **Cloudflare 快速隧道 + token 鉴权** 连接 Google Colab 上运行的 ComfyUI，
-用 **Anima（2B DiT 动漫模型）** 文生图。一键模式支持 **T4 GPU**（默认，fp16）和 **TPU v5e1**（实验，bf16，约 2 倍速）。
+手机 App（Kotlin + Jetpack Compose）通过 **Cloudflare 快速隧道 + token 鉴权** 连接 Google Colab，
+支持 **Anima 与 MOSS-Image-SFT 文生图**，以及 **Qwen3.8-27B 独立多轮聊天**。生图支持 T4 / TPU v5e1；
+MOSS 与聊天首版使用免费 T4。生图和聊天在同一 Colab 会话内互斥切换，复用 PAIR 与模型缓存。
 不搬 ComfyUI 前端，只保留手机真正需要的功能。
 
 界面按 Google 最新设计语言 **Material 3 Expressive** 重做：深/浅色 + Material You 动态取色、
@@ -16,6 +17,7 @@
 │ Kotlin+Compose│   Bearer token  │ (trycloudflare)   │             │ gateway:8081   │
 └──────────────┘                 └──────────────────┘             │   ↓ token 校验  │
                                                                   │ ComfyUI:8188   │
+                                                                  │ llama.cpp:8000 │
                                                                   │ (仅 127.0.0.1) │
                                                                   └───────────────┘
 ```
@@ -30,10 +32,10 @@
 | 路径 | 内容 |
 |---|---|
 | `android/` | App 源码（Gradle 9.9 / AGP 9.5.1 / Kotlin 2.4.21 / Compose BOM 2026.09 / material3 1.5.0-rc01） |
-| `colab/anima_colab.ipynb` | 手机「全部运行」即可的服务端笔记本（装 ComfyUI + base 模型 + 网关 + 隧道） |
+| `colab/anima_colab.ipynb` | 备用服务端笔记本（ComfyUI 生图或 llama.cpp 聊天 + 网关 + 隧道） |
 | `colab/gateway.py` | token 鉴权反向代理（App 只需要它暴露的接口） |
 | `colab/build_notebook.py` | 由模板生成 ipynb（改服务端代码后重新生成） |
-| `docs/contract.md` | App ⇄ 网关 ⇄ ComfyUI 接口契约（开发对齐唯一依据） |
+| `docs/contract.md` | App ⇄ 网关 ⇄ ComfyUI / llama.cpp 接口契约（开发对齐唯一依据） |
 | `docs/DESIGN.md` | 重设计规范：M3 Expressive 令牌、共享组件 API、屏幕蓝图、验收清单 |
 | `docs/design/m3-expressive-reference.md` | Google 最新设计标准研究：色彩/字体/形状/动效/组件 API/QA 清单 |
 | `docs/device-debug.md` | 不亮屏调试 Android（scrcpy 熄屏镜像 / 无线调试 / 护 AMOLED） |
@@ -47,14 +49,15 @@
 
 ## 界面（Material 3 Expressive）
 
-四个主页面：**生成 / 图库 / 速查 / 设置**，底部为 M3 Expressive 短导航栏；页面切换使用弹性位移+淡入动效。
+五个主页面：**生成 / 图库 / 速查 / 设置 / 聊天**，底部为 M3 Expressive 短导航栏；页面切换使用弹性位移+淡入动效。
 
 - **生成**：Hero 状态区（一键连接 Colab）→ 提示词卡（负向可折叠、自动质量开关）→ 可折叠参数卡
   （步数/CFG/张数/采样器/尺寸/种子/LoRA）→ SplitButton 主操作（生成 + 随机种子重试/存模板）→ 波浪进度 + 结果大图。
 - **图库**：服务器历史双列错落网格（按实际宽高比占位）→ 全屏查看器（多图翻页、浮动工具栏保存/分享/填回参数）。
 - **速查**：Tag / 模板双模式，分类 Tab、中英文搜索、正/负向插入、常用片段、模板应用。
-- **设置**：Colab 一键启动（运行设备可选 T4 / TPU v5e1，完整状态机 + 部署日志）、**外观**（跟随系统/浅色/深色 + 动态取色开关 + 品牌色板）、
+- **设置**：Colab 一键启动（生图 / AI 聊天模式、Anima / MOSS 模型选择、T4 / TPU v5e1、完整状态机 + 部署日志）、**外观**（跟随系统/浅色/深色 + 动态取色开关 + 品牌色板）、
   通知与保存、手动配对、服务器信息、使用说明、关于。
+- **聊天**：一键部署 Qwen3.8-27B UD-Q3_K_XL，支持中文多轮对话、SSE 流式输出、思考状态、停止、重试、清空与本机记录恢复。
 
 | 生成 | 图库 | 速查 | 设置 |
 |---|---|---|---|
@@ -70,12 +73,13 @@
 ## 手机端使用流程（一键模式，推荐）
 
 1. **登录一次**：设置页「Colab 一键启动」→ 登录 Google（浏览器授权，回到 App 点「粘贴授权码完成登录」，把授权码粘进弹窗）。
-2. **一键启动**：在设置页选择运行设备（T4 / TPU v5e1），点「一键启动 Colab」。App 会自动：复用/申请会话 → 在 Colab kernel 里执行部署脚本
-   （`assets/colab_deploy.py`，装 ComfyUI + 下载 base 模型 + 起网关 + Cloudflare 隧道）→ 解析 PAIR → 自动完成配对。
-   首次 3-5 分钟（TPU 会先给 ComfyUI 打设备补丁，4-6 分钟），已部署过的会话几秒完成；进度和部署日志在设置页实时显示。
-3. **生成**：回生成页写提示词 → 生成。App 每 4 分钟自动给 kernel 发心跳保活；不用时点「停止会话」释放。
-4. **后台/通知**：会话期间前台服务常驻通知保活；出图完成自动下载到 App 本地并弹系统通知，
-   点「保存」才写入系统相册（Pictures/AnimaColab）。
+2. **一键启动**：在设置页选择生图或 AI 聊天、模型和运行设备，点一键部署。App 自动复用/申请会话 → 执行
+   `assets/colab_deploy.py` → 启动目标推理服务、网关与隧道 → 解析 PAIR 并完成配对。
+   base 首次约 3-5 分钟；MOSS 需下载约 12GB，Qwen 需下载约 13.1GB 并编译 llama.cpp。进度和日志实时显示。
+3. **使用**：生图模式回生成页写提示词；聊天模式打开底部「聊天」开始多轮对话。App 每 4 分钟发送心跳保活。
+4. **切换**：在设置页改变运行模式后点切换按钮。同一 Colab 会话互斥运行两套推理服务，PAIR 与模型缓存复用。
+5. **后台/通知**：会话期间前台服务常驻通知保活；出图完成自动下载到 App 本地并弹系统通知，
+   点「保存」才写入系统相册（Pictures/AnimaColab）。不用时点「停止会话」释放。
 
 > 一键模式协议移植自 Google 开源的 [google-colab-cli](https://github.com/googlecolab/google-colab-cli)：
 > OAuth（installed-app client + PKCE）→ `colab.research.google.com/tun/m/assign` 申请 T4 / TPU v5e1 →

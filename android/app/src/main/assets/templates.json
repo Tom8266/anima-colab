@@ -233,6 +233,11 @@
       "text": ""
     },
     {
+      "id": "moss",
+      "name": "MOSS-Image 标准负向",
+      "text": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact"
+    },
+    {
       "id": "generic",
       "name": "通用负向",
       "text": "worst quality, low quality, blurry, text, watermark, signature"

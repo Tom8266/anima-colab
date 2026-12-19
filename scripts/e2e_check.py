@@ -9,6 +9,7 @@
 → 轮询 history → /view 下载 PNG 校验 magic → history 参数解析 → 打印耗时。
 """
 import argparse
+import inspect
 import json
 import os
 import re
@@ -71,7 +72,9 @@ class WsCollector(threading.Thread):
         ws_url += f"/ws?clientId={self.client_id}"
         headers = {"Authorization": f"Bearer {self.token}"}
         try:
-            with ws_connect(ws_url, additional_headers=headers, open_timeout=20, close_timeout=2) as ws:
+            header_arg = ("additional_headers" if "additional_headers" in
+                          inspect.signature(ws_connect).parameters else "extra_headers")
+            with ws_connect(ws_url, **{header_arg: headers}, open_timeout=20, close_timeout=2) as ws:
                 while not self.stop.is_set():
                     try:
                         msg = ws.recv(timeout=1)
@@ -195,7 +198,7 @@ def main():
         if "executed" not in types and "execution_success" not in types:
             print("!! 没有收到 executed/execution_success 事件", file=sys.stderr)
             return 1
-    print("\nE2E OK ✅")
+    print("\nE2E OK")
     return 0
 
 

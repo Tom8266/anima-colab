@@ -304,3 +304,23 @@ python3 colab/e2e_check.py --pair '<PAIR>' --out-dir outputs \
 # 5) 释放
 colab stop -s anima-tpu
 ```
+
+## 10. MOSS / Qwen 双模式扩展（本地验证）
+
+- MOSS 工作流按 Comfy-Org 官方 `image_moss_image_t2i.json` 子图实现：
+  `EmptyFlux2LatentImage`、`SkipLayerGuidanceDiTSimple`（single layer 22、end 0.5）、
+  `CLIPLoader(type=moss_image)`，模型内置 shift 5，25 步 / CFG 2.5 / `er_sde` / `simple`。
+- MOSS 权重固定 revision `2929efe3cdd506c0a430bcfca70a9a8d805cc095`，文件元数据：
+  DiT 5,413,698,958 B；Qwen3.5-9B W4A8 7,343,591,088 B；FLUX.2 small VAE 249,521,340 B。
+- Qwen GGUF 固定 revision `4af51b3542f775b0a8e4b310bfb3f17e01c306c9`，
+  `Qwen3.8-27B-UD-Q3_K_XL.gguf` 为 13,146,393,504 B。
+- Python 16 项测试通过，含真实 aiohttp 网关的健康模式、Bearer 鉴权、SSE 转发、非法请求与 MOSS 历史解析。
+- Android 78 项测试完成，2 项按既有条件跳过；含 SSE 中文分包、推理增量、停止读取、HTTP 错误、
+  部署目标注入、MOSS 节点图、聊天目录与上下文裁剪。停止测试验证了 `Call.cancel()` 能中断阻塞读取。
+- 本地 mock 聊天 E2E 6/6：公开/鉴权健康、401、两轮 SSE、多轮消息均通过。
+- 本地 mock base 与 MOSS 图片 E2E 各 19/19：健康、模型信息、提交、WS 进度、历史参数、PNG 与错误码全过；
+  `scripts/e2e_check.py` 备用入口也通过。兼容 `websockets` 新旧 headers 参数及无代理直连。
+- TPU 补丁检查 11/11 锚点各命中一次，修补后的 `model_management.py` 编译通过。
+- 嵌套部署分支保留原始源码字符串，外层部署脚本、notebook 提取脚本和分支源码均通过编译检查。
+- 本次未执行真实 Colab T4 与手机端验收：adb 无可用设备或模拟器，Colab CLI 无 OAuth 凭据且浏览器未登录。
+  真机界面、MOSS 真实出图、Qwen 真实推理及双向切换仍待环境可用后验收；本地结果不代替云端验收。

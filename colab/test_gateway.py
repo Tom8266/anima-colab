@@ -77,6 +77,20 @@ class GatewayHistoryTest(unittest.TestCase):
         self.assertEqual("base", item["params"]["profileId"])
         self.assertEqual("out.png", item["images"][0]["filename"])
 
+    def test_moss_graph_parses_flux_latent_and_skip_layer_model(self):
+        nodes = graph()
+        nodes["6"]["class_type"] = "EmptyFlux2LatentImage"
+        nodes["10"] = {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {
+            "single_layers": "22", "double_layers": "", "start_percent": 0, "end_percent": 0.5,
+            "model": ["5", 0],
+        }}
+        params = _history_params(nodes)
+        self.assertEqual("graph.safetensors", params["model"])
+        self.assertEqual(832, params["width"])
+        self.assertEqual(1216, params["height"])
+        self.assertEqual(2, params["batch"])
+        self.assertIsNone(params["lora"])
+
     def test_invalid_graph_returns_safe_defaults(self):
         params = _history_params(None)
         self.assertEqual("", params["model"])

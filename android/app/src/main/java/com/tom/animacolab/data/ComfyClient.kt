@@ -199,13 +199,17 @@ class ComfyClient {
         return ApiException("$hint（$detail）")
     }
 
-    private fun parseHealth(o: JSONObject): Health = Health(
+    internal fun parseHealth(o: JSONObject): Health = Health(
         ok = o.optBoolean("ok", false),
         comfy = o.optBoolean("comfy", false),
         running = queueCount(o.optJSONObject("queue"), "running"),
         pending = queueCount(o.optJSONObject("queue"), "pending"),
         device = o.optString("device").ifBlank { null },
         vramTotalGb = o.optDouble("vram_total_gb", 0.0).takeIf { it > 0 },
+        chat = o.optBoolean("chat", false),
+        mode = o.optString("mode", "image"),
+        target = o.optString("target"),
+        status = o.optString("status"),
     )
 
     /** 队列字段兼容整数与 prompt_id 数组两种形态 */

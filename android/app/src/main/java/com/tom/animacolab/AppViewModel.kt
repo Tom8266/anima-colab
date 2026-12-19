@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.tom.animacolab.data.ApiException
 import com.tom.animacolab.data.Assets
 import com.tom.animacolab.data.AvailableModel
+import com.tom.animacolab.data.ChatModelPreset
 import com.tom.animacolab.data.ComfyClient
 import com.tom.animacolab.data.Config
 import com.tom.animacolab.data.ConfigStore
@@ -36,6 +37,7 @@ import com.tom.animacolab.data.WorkflowRegistry
 import com.tom.animacolab.colab.ColabAccelerator
 import com.tom.animacolab.colab.ColabSessionManager
 import com.tom.animacolab.colab.ColabSessionStore
+import com.tom.animacolab.colab.DeploymentTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -56,6 +58,7 @@ data class UiState(
     val info: ServerInfo? = null,
     val form: FormState = FormState(),
     val presets: List<ModelPreset> = emptyList(),
+    val chatPresets: List<ChatModelPreset> = emptyList(),
     val modelCatalogError: String? = null,
     val tagCategories: List<TagCategory> = emptyList(),
     val snippets: List<Snippet> = emptyList(),
@@ -74,16 +77,25 @@ data class UiState(
     val session: ColabSessionManager.State = ColabSessionManager.State.Off,
     val deployLogs: List<String> = emptyList(),
     val colabAccelerator: ColabAccelerator = ColabAccelerator.T4,
+    val deployTarget: DeploymentTarget = DeploymentTarget.Image,
     val deployModelIds: Set<String> = setOf("base"),
+    val chatModelId: String = "qwen3.8-27b",
     val googleLoggedIn: Boolean = false,
     val authUrlToOpen: String? = null,
     val autoDownload: Boolean = true,
     val backgroundKeepalive: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.System,
     val dynamicColor: Boolean = false,
+    val chatBusy: Boolean = false,
 ) {
     val availableModels: List<AvailableModel> get() = buildAvailable(info, presets)
     val currentPreset: ModelPreset? get() = presets.firstOrNull { it.id == form.modelId }
+    val imageReady: Boolean get() = (connection as? ConnectionState.Ready)?.health?.let {
+        it.comfy && it.mode == DeploymentTarget.Image.id && it.status != "switching"
+    } == true
+    val chatReady: Boolean get() = (connection as? ConnectionState.Ready)?.health?.let {
+        it.chat && it.mode == DeploymentTarget.Chat.id && it.status != "switching"
+    } == true
 
     companion object {
         fun buildAvailable(info: ServerInfo?, presets: List<ModelPreset>): List<AvailableModel> =
@@ -121,6 +133,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 config = config,
                 form = form,
                 presets = assets.presets,
+                chatPresets = assets.chatPresets,
                 modelCatalogError = assets.modelError,
                 tagCategories = assets.tagCategories,
                 snippets = assets.snippets,
@@ -131,17 +144,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 themeMode = store.themeMode,
                 dynamicColor = store.dynamicColor,
                 colabAccelerator = ColabAccelerator.fromId(colabSessionStore.accelerator),
+                deployTarget = DeploymentTarget.fromId(colabSessionStore.deploymentTarget),
                 deployModelIds = colabSessionStore.modelIds,
+                chatModelId = colabSessionStore.chatModelId,
                 connection = if (config.configured) ConnectionState.Checking else ConnectionState.NotConfigured,
             )
         }
         if (config.configured) connect()
 
         viewModelScope.launch {
-            colabSession.state.collect { st -> _state.update { it.copy(session = st) } }
+            colabSession.state.collect { st ->
+                _state.update { it.copy(session = st) }
+                if (st is ColabSessionManager.State.Ready) connect()
+            }
         }
         viewModelScope.launch {
             colabSession.logs.collect { logs -> _state.update { it.copy(deployLogs = logs) } }
+        }
+        viewModelScope.launch {
+            animaApp.chatBusy.collect { busy -> _state.update { it.copy(chatBusy = busy) } }
         }
         viewModelScope.launch {
             colabSession.pair.collect { pair ->
@@ -176,16 +197,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val health = client.health(config.baseUrl, config.token)
-                if (!health.comfy) {
+                if (!health.comfy && !health.chat) {
+                    val reason = if (health.mode == "switching" || health.status == "switching") {
+                        "Colab 正在切换运行模式，请稍候再刷新"
+                    } else {
+                        "Colab 推理服务还没就绪，等部署脚本跑完再试"
+                    }
                     _state.update {
                         it.copy(
-                            connection = ConnectionState.Error("Colab 里的 ComfyUI 还没就绪，等部署脚本跑完再试"),
+                            connection = ConnectionState.Error(reason),
                             serverQueue = QueueStatus(health.running, health.pending),
                         )
                     }
                     return@launch
                 }
-                val info = runCatching { client.info(config.baseUrl, config.token) }.getOrNull()
+                val info = if (health.comfy) {
+                    runCatching { client.info(config.baseUrl, config.token) }.getOrNull()
+                } else {
+                    null
+                }
                 _state.update { s ->
                     val available = UiState.buildAvailable(info, s.presets)
                     val selected = if (s.form.modelArtifact.isBlank()) {
@@ -331,6 +361,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setColabAccelerator(accelerator: ColabAccelerator) {
         if (accelerator == _state.value.colabAccelerator) return
+        if (_state.value.deployTarget == DeploymentTarget.Chat && accelerator.isTpu) {
+            message("Qwen 聊天使用 T4；切到生图模式后可选择 TPU")
+            return
+        }
         val session = _state.value.session
         if (colabSession.isBusy || session is ColabSessionManager.State.Ready) {
             message("先停止当前 Colab 会话，再切换运行设备")
@@ -360,24 +394,98 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun startColabSession() {
+    fun setDeployTarget(target: DeploymentTarget) {
+        if (target == _state.value.deployTarget) return
+        if (target == DeploymentTarget.Chat && _state.value.colabAccelerator.isTpu) {
+            message("AI 聊天需要 T4，请确认切换到 T4 后再部署")
+            return
+        }
+        colabSessionStore.deploymentTarget = target.id
+        _state.update { it.copy(deployTarget = target) }
+        val current = _state.value.session
+        if (current is ColabSessionManager.State.Ready && current.target != target) {
+            message("已选择${target.label}，点击切换按钮后在同一会话部署")
+        }
+    }
+
+    fun setChatModel(modelId: String) {
+        val preset = _state.value.chatPresets.firstOrNull { it.id == modelId && it.downloadable } ?: return
+        colabSessionStore.chatModelId = preset.id
+        _state.update { it.copy(chatModelId = preset.id) }
+    }
+
+    private fun hasActiveImageJob(): Boolean = when (_state.value.job) {
+        is JobState.Submitting, is JobState.Queued, is JobState.Running -> true
+        else -> false
+    }
+
+    fun startColabSession() = startDeployment(_state.value.deployTarget)
+
+    fun startDeployment(target: DeploymentTarget) {
         if (!googleAuth.isLoggedIn()) {
             message("先登录 Google 账号")
             return
         }
-        val accelerator = _state.value.colabAccelerator
-        val invalid = _state.value.deployModelIds.filter { id ->
-            val preset = _state.value.presets.firstOrNull { it.id == id }
-            preset?.downloadable != true || accelerator.id !in preset.accelerators
-        }
-        if (_state.value.deployModelIds.isEmpty() || invalid.isNotEmpty()) {
-            message("所选模型缺少下载配置或不兼容当前设备，请重新选择")
+        if (hasActiveImageJob()) {
+            message("请先等待出图完成或取消当前任务")
             return
         }
-        colabSessionStore.modelIds = _state.value.deployModelIds
+        if (_state.value.chatBusy) {
+            message("请先在聊天页停止当前回答，再切换运行模式")
+            return
+        }
+        val accelerator = _state.value.colabAccelerator
+        if (target == DeploymentTarget.Chat) {
+            val preset = _state.value.chatPresets.firstOrNull { it.id == _state.value.chatModelId }
+            if (accelerator.isTpu || preset?.downloadable != true || accelerator.id !in preset.accelerators) {
+                message("聊天模型缺少下载配置或当前设备不兼容，请选择 T4")
+                return
+            }
+            colabSessionStore.chatModelId = preset.id
+        } else {
+            val invalid = _state.value.deployModelIds.filter { id ->
+                val preset = _state.value.presets.firstOrNull { it.id == id }
+                preset?.downloadable != true || accelerator.id !in preset.accelerators
+            }
+            if (_state.value.deployModelIds.isEmpty() || invalid.isNotEmpty()) {
+                message("所选模型缺少下载配置或不兼容当前设备，请重新选择")
+                return
+            }
+            colabSessionStore.modelIds = _state.value.deployModelIds
+        }
+        colabSessionStore.deploymentTarget = target.id
+        _state.update { it.copy(deployTarget = target) }
         colabSession.forgetFailure()
         colabSession.start()
-        message("正在启动 Colab ${_state.value.colabAccelerator.label}…")
+        message("正在${if (target == DeploymentTarget.Chat) "切换到聊天" else "启动生图"}模式（Colab ${accelerator.label}）…")
+    }
+
+    fun confirmChatT4() {
+        if (!googleAuth.isLoggedIn()) {
+            message("先登录 Google 账号")
+            return
+        }
+        if (_state.value.chatBusy) {
+            message("请先在聊天页停止当前回答，再切换运行模式")
+            return
+        }
+        if (hasActiveImageJob()) {
+            message("请先等待出图完成或取消当前任务")
+            return
+        }
+        viewModelScope.launch {
+            if (colabSession.isBusy) colabSession.cancelStart()
+            if (colabSessionStore.hasSession || colabSessionStore.hasPair) {
+                colabSession.stop()
+                clearManagedConfig()
+            }
+            colabSessionStore.accelerator = ColabAccelerator.T4.id
+            colabSessionStore.deploymentTarget = DeploymentTarget.Chat.id
+            _state.update {
+                it.copy(colabAccelerator = ColabAccelerator.T4, deployTarget = DeploymentTarget.Chat)
+            }
+            startDeployment(DeploymentTarget.Chat)
+        }
     }
 
     fun cancelColabStart() {
@@ -547,6 +655,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val config = s.config
         if (!config.configured) {
             message("先到设置里粘贴 Colab 的配对信息")
+            return
+        }
+        if (!s.imageReady) {
+            message("当前是聊天模式，请先在设置中切换回生图")
             return
         }
         if (s.job is JobState.Submitting || s.job is JobState.Queued || s.job is JobState.Running) {

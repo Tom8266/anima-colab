@@ -1,7 +1,8 @@
 # Anima Colab — 项目约定
 
-Android App（Kotlin + Compose）通过 Cloudflare 隧道连接 Colab 上的 ComfyUI 出图。
+Android App（Kotlin + Compose）通过 Cloudflare 隧道连接 Colab：ComfyUI 运行 Anima / MOSS 出图，llama.cpp 运行 Qwen 聊天。
 结构：`android/` App、`colab/` 服务端、`docs/`（contract / DESIGN / QA / device-debug）、`scripts/` 工具。
+生图与聊天互斥切换；模型权威目录为 `colab/model_catalog.json`，部署载荷和 App assets 由 `colab/build_notebook.py` 生成。
 真机：Xiaomi M2012K11AC（adb 自动识别），1080×2400 @440dpi（392×873dp）。
 
 ## 真机调试：默认熄屏

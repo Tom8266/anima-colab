@@ -29,16 +29,29 @@ DEPLOY = ROOT / "colab" / "deploy_script.py"
 RAW_URL = "https://raw.githubusercontent.com/comfyanonymous/ComfyUI/{tag}/comfy/model_management.py"
 
 
-def load_patches():
-    source = DEPLOY.read_text(encoding="utf-8")
+def patch_nodes(source):
     tree = ast.parse(source)
     wanted = {"TPU_HELPER", "TPU_PATCHES"}
-    nodes = [
-        node for node in tree.body
-        if isinstance(node, ast.Assign)
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id in wanted
-    ]
+    nodes = []
+    for parent in tree.body:
+        candidates = [parent] + (parent.body if isinstance(parent, ast.If) else [])
+        for node in candidates:
+            if (isinstance(node, ast.Assign)
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in wanted):
+                nodes.append(node)
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                call = node.value
+                if (isinstance(call.func, ast.Name) and call.func.id == "exec"
+                        and call.args and isinstance(call.args[0], ast.Constant)
+                        and isinstance(call.args[0].value, str)):
+                    nodes.extend(patch_nodes(call.args[0].value))
+    return nodes
+
+
+def load_patches():
+    source = DEPLOY.read_text(encoding="utf-8")
+    nodes = patch_nodes(source)
     namespace = {}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(DEPLOY), "exec"), namespace)
     patches = namespace.get("TPU_PATCHES")

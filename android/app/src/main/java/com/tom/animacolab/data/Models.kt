@@ -56,6 +56,28 @@ data class ModelPreset(
             match.any { it.isNotBlank() && filename.contains(it, ignoreCase = true) }
 }
 
+data class ChatModelPreset(
+    val id: String,
+    val display: String,
+    val desc: String,
+    val runtime: String,
+    val modelFile: String,
+    val artifacts: List<ModelArtifact>,
+    val context: Int,
+    val maxOutput: Int,
+    val temperature: Double,
+    val topP: Double,
+    val topK: Int,
+    val minP: Double,
+    val recommended: Boolean = false,
+    val accelerators: List<String> = listOf("t4"),
+    val deployable: Boolean = true,
+) {
+    val downloadable: Boolean
+        get() = deployable && runtime == "llama_cpp" && artifacts.any { it.role == "model" } &&
+            artifacts.all { it.url.isNotBlank() && it.minBytes > 0 }
+}
+
 data class ModelSelection(val profileId: String, val artifactName: String) {
     val key: String get() = "$profileId\n$artifactName"
 }
@@ -89,6 +111,10 @@ data class Health(
     val pending: Int,
     val device: String?,
     val vramTotalGb: Double?,
+    val chat: Boolean = false,
+    val mode: String = "image",
+    val target: String = "",
+    val status: String = "",
 )
 
 data class ServerInfo(

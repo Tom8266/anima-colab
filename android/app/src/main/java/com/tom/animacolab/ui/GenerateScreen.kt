@@ -392,9 +392,13 @@ private fun headerStatus(state: UiState, vm: AppViewModel): HeaderStatus {
 
         connection is ConnectionState.Ready ->
             HeaderStatus(
-                label = "已连接",
+                label = if (connection.health.chat && !connection.health.comfy) "聊天已连接" else "已连接",
                 tone = StatusTone.Success,
-                subtitle = vm.serverSummary() + " · 队列 " + (state.serverQueue.running + state.serverQueue.pending),
+                subtitle = if (connection.health.chat && !connection.health.comfy) {
+                    "Qwen3.8 已就绪 · 生图模式已切换"
+                } else {
+                    vm.serverSummary() + " · 队列 " + (state.serverQueue.running + state.serverQueue.pending)
+                },
             )
 
         connection is ConnectionState.Checking ->
@@ -543,7 +547,7 @@ private fun HeroLoginContent(
     var showLoginCode by rememberSaveable { mutableStateOf(false) }
     HeroTitle("连上云端画布")
     Spacer(Modifier.height(Spacing.sm))
-    HeroBody("登录 Google 后，一键创建 Colab ${accelerator.shortLabel} 会话：自动部署 ComfyUI + Anima 并完成配对。")
+    HeroBody("登录 Google 后，一键创建 Colab ${accelerator.shortLabel} 会话：自动部署 ComfyUI 与所选生图模型并完成配对。")
     Spacer(Modifier.height(Spacing.lg))
     PrimaryActionButton(
         text = "登录 Google",
@@ -577,7 +581,7 @@ private fun HeroStartContent(
     HeroTitle("开始云端创作")
     Spacer(Modifier.height(Spacing.sm))
     HeroBody(
-        "点一下自动创建 Colab ${accelerator.shortLabel}、部署 ComfyUI + Anima、完成配对" +
+        "点一下自动创建 Colab ${accelerator.shortLabel}、部署 ComfyUI 与所选生图模型、完成配对" +
             if (accelerator.isTpu) "（首次约 4-6 分钟，首图需编译）。" else "（首次约 3-5 分钟）。",
     )
     Spacer(Modifier.height(Spacing.lg))
@@ -1251,7 +1255,7 @@ private fun GenerateAction(
     onSaveTemplate: () -> Unit,
     onClearPrompt: () -> Unit,
 ) {
-    val ready = state.connection is ConnectionState.Ready
+    val ready = state.imageReady
     val focusManager = LocalFocusManager.current
     var menuOpen by remember { mutableStateOf(false) }
     val shapes = SplitButtonDefaults.leadingButtonShapesFor(SplitButtonDefaults.MediumContainerHeight)

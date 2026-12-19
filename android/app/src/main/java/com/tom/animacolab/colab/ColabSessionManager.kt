@@ -20,18 +20,22 @@ import java.util.UUID
 
 /**
  * 「一键模式」会话管理器：登录 Google 后，自动复用/申请 Colab T4 或 TPU v5e1 会话 →
- * 创建 Jupyter kernel → 在 kernel 里执行内置部署脚本 → 解析 PAIR → 自动完成 App 配对。
- *
- * 部署脚本 assets/colab_deploy.py 与 Colab 笔记本是同一份逻辑（幂等）：
- * 已部署过的会话几秒内就能返回 PAIR；新会话首次约 3-5 分钟。
+ * 创建 Jupyter kernel → 执行内置部署脚本 → 解析 PAIR → 自动完成 App 配对。
+ * 部署目标由 `ANIMA_DEPLOY_TARGET` 区分：ComfyUI 生图或 llama.cpp 聊天；
+ * 同一 T4 会话切换目标时复用 PAIR 与模型缓存。
  *
  * TPU 模式通过环境变量 `ANIMA_ACCELERATOR=tpu` 让部署脚本打 ComfyUI 设备补丁、
  * 改用 bf16 启动；每个 kernel 都是新建的，避免 kernel 先 import torch 占住 TPU。
  */
-internal fun deployEnvironmentPrefix(accelerator: ColabAccelerator, modelIds: Set<String>): String {
+internal fun deployEnvironmentPrefix(
+    accelerator: ColabAccelerator,
+    modelIds: Set<String>,
+    target: DeploymentTarget = DeploymentTarget.Image,
+): String {
     val models = JSONArray(modelIds.sorted()).toString()
     return "import os\n" +
         "os.environ['ANIMA_ACCELERATOR'] = '${accelerator.deployMode}'\n" +
+        "os.environ['ANIMA_DEPLOY_TARGET'] = '${target.id}'\n" +
         "os.environ['ANIMA_MODEL_IDS'] = ${JSONObject.quote(models)}\n"
 }
 
@@ -46,7 +50,11 @@ class ColabSessionManager(
         data object Off : State
         data object Starting : State
         data class Deploying(val stage: String, val logLines: Int) : State
-        data class Ready(val device: String, val startedAtMs: Long) : State
+        data class Ready(
+            val device: String,
+            val startedAtMs: Long,
+            val target: DeploymentTarget = DeploymentTarget.Image,
+        ) : State
         data class Failed(val message: String) : State
     }
 
@@ -84,8 +92,12 @@ class ColabSessionManager(
 
     fun start() {
         if (startJob?.isActive == true) return
+        keepaliveJob?.cancel()
+        keepaliveJob = null
         val accelerator = selectedAccelerator()
-        startJob = scope.launch { runStart(accelerator) }
+        val target = DeploymentTarget.fromId(store.deploymentTarget)
+        val modelIds = if (target == DeploymentTarget.Chat) setOf(store.chatModelId) else store.modelIds
+        startJob = scope.launch { runStart(accelerator, target, modelIds) }
     }
 
     fun cancelStart() {
@@ -98,7 +110,11 @@ class ColabSessionManager(
         if (_state.value is State.Failed) _state.value = State.Off
     }
 
-    private suspend fun runStart(accelerator: ColabAccelerator) {
+    private suspend fun runStart(
+        accelerator: ColabAccelerator,
+        target: DeploymentTarget,
+        modelIds: Set<String>,
+    ) {
         if (!auth.isLoggedIn()) {
             _state.value = State.Failed("先登录 Google 账号，才能自动创建 Colab 会话")
             return
@@ -144,14 +160,15 @@ class ColabSessionManager(
             store.kernelId = kernelId
             appendLog("kernel 已创建：$kernelId")
 
-            appendLog("开始部署 ComfyUI + 所选模型（${accelerator.label}，首次约 3-5 分钟，已部署过会快很多）…")
-            _state.value = State.Deploying("部署中…", _logs.value.size)
+            val targetLabel = if (target == DeploymentTarget.Chat) "Qwen3.8 + llama.cpp" else "ComfyUI + 所选模型"
+            appendLog("开始部署 $targetLabel（${accelerator.label}，缓存文件会直接复用）…")
+            _state.value = State.Deploying("部署${target.label}模式…", _logs.value.size)
 
             val parser = LineBuffer()
             val ok = kernelClient.execute(
                 kernelId = kernelId,
-                code = readDeployScript(accelerator),
-                timeoutMs = 20 * 60 * 1000L,
+                code = readDeployScript(accelerator, target, modelIds),
+                timeoutMs = if (target == DeploymentTarget.Chat) 45 * 60 * 1000L else 20 * 60 * 1000L,
                 onStream = { _, text ->
                     parser.feed(text).forEach { line -> handleDeployLine(line) }
                 },
@@ -172,9 +189,10 @@ class ColabSessionManager(
             }
             store.pairUrl = found.baseUrl
             store.pairToken = found.token
+            store.activeDeploymentTarget = target.id
             store.startedAtMs = System.currentTimeMillis()
             _pair.value = found
-            _state.value = State.Ready(accelerator.label, store.startedAtMs)
+            _state.value = State.Ready(accelerator.label, store.startedAtMs, target)
             appendLog("✅ Colab 已就绪，PAIR 已自动填入：${found.baseUrl}")
             startKeepalive()
         } catch (e: CancellationException) {
@@ -277,7 +295,11 @@ class ColabSessionManager(
         if (isBusy) return _state.value is State.Ready
         if (_state.value is State.Ready) return true
         if (!store.hasPair || store.endpoint.isBlank() || !auth.isLoggedIn()) return false
-        _state.value = State.Ready(selectedAccelerator().label, store.startedAtMs)
+        _state.value = State.Ready(
+            selectedAccelerator().label,
+            store.startedAtMs,
+            DeploymentTarget.fromId(store.activeDeploymentTarget),
+        )
         appendLog("恢复上次的 Colab 会话，已启动后台保活")
         startKeepalive()
         return true
@@ -299,12 +321,14 @@ class ColabSessionManager(
 
     // ---------------- 内部 ----------------
 
-    private fun readDeployScript(accelerator: ColabAccelerator): String {
+    private fun readDeployScript(
+        accelerator: ColabAccelerator,
+        target: DeploymentTarget,
+        modelIds: Set<String>,
+    ): String {
         val source = context.assets.open("colab_deploy.py")
             .bufferedReader(Charsets.UTF_8).use { it.readText() }
-        // 部署脚本同时用于笔记本的“运行时自动识别”；App 明确知道申请的是哪种卡，
-        // 用环境变量传下去，脚本会在检测结果不一致时快速失败并给出提示。
-        return deployEnvironmentPrefix(accelerator, store.modelIds) + source
+        return deployEnvironmentPrefix(accelerator, modelIds, target) + source
     }
 
     private fun rememberProxy(proxy: RuntimeProxyInfo) {

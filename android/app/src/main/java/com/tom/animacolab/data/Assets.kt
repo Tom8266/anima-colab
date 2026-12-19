@@ -15,6 +15,11 @@ class Assets(private val context: Context) {
     private val models: ModelLoadResult by lazy { loadModels() }
     val presets: List<ModelPreset> get() = models.items
     val modelError: String? get() = models.error
+    val chatPresets: List<ChatModelPreset> by lazy {
+        read("models.json")?.let { raw ->
+            runCatching { ModelCatalogParser.parseChatModels(raw) }.getOrDefault(emptyList())
+        }.orEmpty()
+    }
     val tagCategories: List<TagCategory> by lazy { loadTags() }
     val negativePresets: List<NegativePreset> by lazy { loadNegatives() }
     val snippets: List<Snippet> by lazy { loadSnippets() }

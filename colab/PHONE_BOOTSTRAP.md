@@ -12,6 +12,8 @@
 - 2026-11-21 扩展：`--accelerator tpu` 可复刻 App 的 TPU v5e1 一键模式
   （`variant=TPU&accelerator=V5E1`；脚本注入 `ANIMA_ACCELERATOR=tpu`，TPU 部署细节见
   [`TESTING.md` §9](TESTING.md)）。以下以 T4 为例。
+- 2026-12-12 扩展：`--target chat` 注入 `ANIMA_DEPLOY_TARGET=chat`，默认模型为 `qwen3.8-27b`；
+  `--model-id` 可显式指定目标模型，图片模型可重复传入。
 
 ## 0. 命令
 
@@ -23,6 +25,14 @@ python3 colab/phone_bootstrap.py --proxy http://127.0.0.1:7890 \
 # TPU v5e1（复用/申请 TPU 会话）
 python3 colab/phone_bootstrap.py --accelerator tpu --proxy http://127.0.0.1:7890 \
         --pair-out /tmp/pair.txt
+
+# Qwen 聊天（T4，首次下载和编译需更长等待）
+python3 colab/phone_bootstrap.py --target chat --exec-timeout 3600 \
+        --proxy http://127.0.0.1:7890 --pair-out /tmp/pair.txt
+
+# MOSS 生图（T4）
+python3 colab/phone_bootstrap.py --model-id moss-sft \
+        --proxy http://127.0.0.1:7890 --pair-out /tmp/pair.txt
 
 # 调试：通过同一条 kernel 通道执行任意代码（等价 App 的“远程执行”能力）
 python3 colab/phone_bootstrap.py --proxy http://127.0.0.1:7890 \
