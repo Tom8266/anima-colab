@@ -28,6 +28,11 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile colab/*.py scripts/check_tpu_patches.py
 
+      - name: Python unit tests
+        run: |
+          python3 -m pip install --quiet aiohttp
+          python3 -m unittest discover -s colab -p 'test_*.py' -v
+
       - name: Generated assets are in sync
         run: |
           python3 colab/build_notebook.py
@@ -35,7 +40,8 @@ jobs:
             colab/anima_colab.ipynb \
             colab/deploy_script.py \
             android/app/src/main/assets/anima_colab.ipynb \
-            android/app/src/main/assets/colab_deploy.py; then
+            android/app/src/main/assets/colab_deploy.py \
+            android/app/src/main/assets/models.json; then
             echo "::error::生成物与模板不一致：请本地运行 python3 colab/build_notebook.py 并提交"
             exit 1
           fi

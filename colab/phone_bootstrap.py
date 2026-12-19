@@ -31,6 +31,7 @@ Exit code 0 only when the deployment finished and a PAIR line was found.
 """
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -433,10 +434,17 @@ async def _connect(proxy_info, kernel_id, session_id, proxy, timeout=30):
     last_error = None
     for proxy_arg, label in candidates:
         try:
-            connection = await websockets.connect(
-                url, additional_headers=headers, proxy=proxy_arg,
-                open_timeout=timeout, ping_interval=20, max_size=None,
-            )
+            parameters = inspect.signature(websockets.connect).parameters
+            header_arg = "additional_headers" if "additional_headers" in parameters else "extra_headers"
+            options = {header_arg: headers, "open_timeout": timeout,
+                       "ping_interval": 20, "max_size": None}
+            if proxy_arg:
+                if "proxy" in parameters:
+                    options["proxy"] = proxy_arg
+                else:
+                    os.environ.setdefault("HTTPS_PROXY", proxy_arg)
+                    os.environ.setdefault("HTTP_PROXY", proxy_arg)
+            connection = await websockets.connect(url, **options)
             log("kernel channels connected (%s)" % label)
             return connection
         except Exception as exc:  # noqa: BLE001 - report which route failed
@@ -529,6 +537,10 @@ def main(argv=None):
                         help="proxy URL for Colab runtime HTTP/WS (default: direct, then --proxy)")
     parser.add_argument("--accelerator", choices=sorted(ACCELERATORS), default="t4",
                         help="Colab accelerator to reuse/assign (default: t4)")
+    parser.add_argument("--target", choices=("image", "chat"), default="image",
+                        help="deployment target (default: image)")
+    parser.add_argument("--model-id", action="append", default=None,
+                        help="model id to deploy; repeat for multiple image models")
     parser.add_argument("--max-assign-wait", type=float, default=600.0)
     parser.add_argument("--exec-file", default=str(DEFAULT_DEPLOY_SCRIPT),
                         help="file whose source is sent to the kernel (default: deploy_script.py)")
@@ -620,10 +632,13 @@ def main(argv=None):
         code = deploy_path.read_text(encoding="utf-8")
         log("== step 4: execute %s (%d bytes) ==" % (deploy_path, len(code)))
     # make sure the kernel cwd is /content (the Colab working directory)
+    model_ids = args.model_id or (["qwen3.8-27b"] if args.target == "chat" else ["base"])
     prelude = ("import os\n"
-               "os.environ['ANIMA_ACCELERATOR'] = '%s'\n"
-               "os.makedirs('/content', exist_ok=True)\n"
-               "os.chdir('/content')\n" % args.accelerator)
+               "os.environ['ANIMA_ACCELERATOR'] = '%s'\n" % args.accelerator
+               + "os.environ['ANIMA_DEPLOY_TARGET'] = '%s'\n" % args.target
+               + "os.environ['ANIMA_MODEL_IDS'] = %r\n" % json.dumps(model_ids)
+               + "os.makedirs('/content', exist_ok=True)\n"
+               + "os.chdir('/content')\n")
     code = prelude + code + "\n"
 
     # -- 5. execute + stream ------------------------------------------------

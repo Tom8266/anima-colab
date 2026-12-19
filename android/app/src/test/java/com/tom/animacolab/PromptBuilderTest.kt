@@ -1,8 +1,10 @@
 package com.tom.animacolab
 
+import com.tom.animacolab.data.AnimaQwenWorkflow
 import com.tom.animacolab.data.GenParams
 import com.tom.animacolab.data.ModelPreset
 import com.tom.animacolab.data.PromptBuilder
+import com.tom.animacolab.data.ResolvedModel
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,9 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PromptBuilderTest {
-
     private fun params(lora: String? = null) = GenParams(
-        unet = "anima-base-v1.0.safetensors",
         positive = "safe, 1girl, solo",
         negative = "worst quality",
         steps = 30,
@@ -25,8 +25,6 @@ class PromptBuilderTest {
         batch = 1,
         seed = 12345L,
         lora = lora,
-        textEncoder = "qwen_3_06b_base.safetensors",
-        vae = "qwen_image_vae.safetensors",
     )
 
     private fun preset(quality: String) = ModelPreset(
@@ -42,11 +40,20 @@ class PromptBuilderTest {
         negativePreset = "base",
         sizes = listOf(1024 to 1024),
         recommended = true,
+        modelFile = "anima-base-v1.0.safetensors",
+    )
+
+    private fun model() = ResolvedModel(
+        preset = preset("masterpiece, best quality"),
+        artifactName = "anima-base-v1.0.safetensors",
+        modelKind = "unet",
+        textEncoder = "qwen_3_06b_base.safetensors",
+        vae = "qwen_image_vae.safetensors",
     )
 
     @Test
     fun graphContainsContractNodes() {
-        val g = PromptBuilder.buildGraph(params())
+        val g = AnimaQwenWorkflow.build(model(), params())
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9").forEach { id ->
             assertTrue("缺少节点 $id", g.has(id))
         }
@@ -73,13 +80,12 @@ class PromptBuilderTest {
 
     @Test
     fun loraAddsModelOnlyNode() {
-        val g = PromptBuilder.buildGraph(params(lora = "anima-turbo-lora-v0.2.safetensors"))
+        val g = AnimaQwenWorkflow.build(model(), params(lora = "anima-turbo-lora-v0.2.safetensors"))
         assertTrue(g.has("10"))
         assertEquals("LoraLoaderModelOnly", g.getJSONObject("10").getString("class_type"))
         val ref = g.getJSONObject("7").getJSONObject("inputs").get("model") as JSONArray
         assertEquals("10", ref.getString(0))
         assertEquals(0, ref.getInt(1))
-        // positive/negative 仍指向文本编码节点
         assertEquals("3", (g.getJSONObject("7").getJSONObject("inputs").get("positive") as JSONArray).getString(0))
     }
 
@@ -95,26 +101,11 @@ class PromptBuilderTest {
     @Test
     fun composePositiveAddsQualityOnce() {
         val base = preset("masterpiece, best quality")
-        assertEquals(
-            "masterpiece, best quality, safe, 1girl",
-            PromptBuilder.composePositive("safe, 1girl", base, autoQuality = true),
-        )
-        assertEquals(
-            "masterpiece, best quality, safe, 1girl",
-            PromptBuilder.composePositive("masterpiece, best quality, safe, 1girl", base, autoQuality = true),
-        )
-        assertEquals(
-            "masterpiece, best quality",
-            PromptBuilder.composePositive("", base, autoQuality = true),
-        )
-        assertEquals(
-            "safe, 1girl",
-            PromptBuilder.composePositive("safe, 1girl", base, autoQuality = false),
-        )
-        assertEquals(
-            "safe, 1girl",
-            PromptBuilder.composePositive("safe, 1girl", preset(""), autoQuality = true),
-        )
+        assertEquals("masterpiece, best quality, safe, 1girl", PromptBuilder.composePositive("safe, 1girl", base, autoQuality = true))
+        assertEquals("masterpiece, best quality, safe, 1girl", PromptBuilder.composePositive("masterpiece, best quality, safe, 1girl", base, autoQuality = true))
+        assertEquals("masterpiece, best quality", PromptBuilder.composePositive("", base, autoQuality = true))
+        assertEquals("safe, 1girl", PromptBuilder.composePositive("safe, 1girl", base, autoQuality = false))
+        assertEquals("safe, 1girl", PromptBuilder.composePositive("safe, 1girl", preset(""), autoQuality = true))
     }
 
     @Test

@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
@@ -63,6 +65,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.tom.animacolab.ui.ChatScreen
 import com.tom.animacolab.ui.ExploreScreen
 import com.tom.animacolab.ui.GalleryScreen
 import com.tom.animacolab.ui.GenerateScreen
@@ -80,7 +83,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** 底部主导航的四个目的地。 */
+/** 底部主导航的目的地；聊天追加在末尾，保留既有页面的导航索引。 */
 private enum class MainTab(
     val label: String,
     val selectedIcon: ImageVector,
@@ -90,11 +93,13 @@ private enum class MainTab(
     Gallery("图库", Icons.Filled.PhotoLibrary, Icons.Outlined.PhotoLibrary),
     Explore("速查", Icons.Filled.Search, Icons.Outlined.Search),
     Settings("设置", Icons.Filled.Settings, Icons.Outlined.Settings),
+    Chat("聊天", Icons.AutoMirrored.Filled.Chat, Icons.AutoMirrored.Outlined.Chat),
 }
 
 @Composable
-fun AnimaApp(vm: AppViewModel = viewModel()) {
+fun AnimaApp(vm: AppViewModel = viewModel(), chatVm: ChatViewModel = viewModel()) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val chatState by chatVm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     val tab = MainTab.entries[tabIndex.coerceIn(0, MainTab.entries.lastIndex)]
@@ -215,6 +220,13 @@ fun AnimaApp(vm: AppViewModel = viewModel()) {
                         MainTab.Gallery -> GalleryScreen(vm, state, onNavigate = { tabIndex = it })
                         MainTab.Explore -> ExploreScreen(vm, state, onBack = { tabIndex = 0 })
                         MainTab.Settings -> SettingsScreen(vm, state)
+                        MainTab.Chat -> ChatScreen(
+                            vm = vm,
+                            chatVm = chatVm,
+                            state = state,
+                            chatState = chatState,
+                            onOpenSettings = { tabIndex = MainTab.Settings.ordinal },
+                        )
                     }
                 }
             }

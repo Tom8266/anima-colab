@@ -8,6 +8,7 @@ import com.tom.animacolab.colab.GoogleAuthStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * 进程级容器：Colab 会话管理器放在 Application 里，这样退到后台/界面重建时
@@ -16,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 class AnimaApplication : Application() {
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val chatBusy = MutableStateFlow(false)
 
     lateinit var authStore: GoogleAuthStore
         private set

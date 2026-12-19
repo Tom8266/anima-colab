@@ -7,7 +7,8 @@
 就能让手机 App 以「已连接 T4、图库 6 张图」的状态跑起来。
 
 用法：
-    python3 scripts/mock_gateway.py                    # 监听 127.0.0.1:8091
+    python3 scripts/mock_gateway.py                    # 监听 127.0.0.1:8091，生图模式
+    python3 scripts/mock_gateway.py --mode chat        # Qwen 聊天 + SSE
     python3 scripts/mock_gateway.py --port 8091 --verbose
     python3 scripts/mock_gateway.py --fixtures outputs # 指定真图目录（默认 outputs/）
 
@@ -15,7 +16,7 @@
     adb reverse tcp:8091 tcp:8091
 
 实现端点（契约 §4）：
-    GET  /anima/v1/health         T4 / 14.6G / comfy=true；带 token 时队列真实统计
+    GET  /anima/v1/health         T4 / 14.6G / image 或 chat 模式；带 token 时队列真实统计
     GET  /anima/v1/info           unets/loras/vaes/text_encoders/samplers/schedulers/defaults
     POST /prompt                  （兼容 /anima/v1/prompt）返回 prompt_id 并异步「生成」完成
     GET  /anima/v1/queue          running/pending（跑模拟生成时 running 非空）
@@ -23,6 +24,7 @@
     POST /anima/v1/interrupt      中断当前模拟生成
     GET  /anima/v1/history        6 条预置记录 + 本次提交的记录（按 created 倒序）
     GET  /anima/v1/history/<id>   单条
+    POST /anima/v1/chat/completions 模拟 Qwen 中文 SSE 流式回复（--mode chat）
     GET  /view?filename=…         真实 PNG 字节（outputs/*.png；找不到时用内置渐变 PNG 兜底）
     WS   /ws?clientId=…           模拟 ComfyUI 事件流：status / execution_start / progress /
                                   executing / executed / execution_success；会回应 ping（pong）
@@ -52,7 +54,7 @@ import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-GATEWAY_VERSION = "0.1.0-mock"
+GATEWAY_VERSION = "0.2.0-mock"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 # 与真实网关 / ComfyUI 对齐的 GPU 信息（契约 §4 health）
@@ -117,10 +119,16 @@ INFO_PAYLOAD = {
     "unets": [
         {"name": "anima-base-v1.0.safetensors", "size_gb": 3.9},
         {"name": "anima-aesthetic-v1.1.safetensors", "size_gb": 3.9},
+        {"name": "community-anima-custom.safetensors", "size_gb": 3.9},
+        {"name": "moss_image_sft_int8_convrot.safetensors", "size_gb": 5.0},
     ],
+    "checkpoints": [],
     "loras": [],
-    "vaes": [{"name": "qwen_image_vae.safetensors"}],
-    "text_encoders": [{"name": "qwen_3_06b_base.safetensors"}],
+    "vaes": [{"name": "qwen_image_vae.safetensors"}, {"name": "flux2-vae_small.safetensors"}],
+    "text_encoders": [
+        {"name": "qwen_3_06b_base.safetensors"},
+        {"name": "qwen3.5_9b_w4a8_gptq.safetensors"},
+    ],
     "samplers": ["er_sde", "euler", "dpmpp_2m"],
     "schedulers": ["simple", "karras", "normal"],
     "defaults": {
@@ -266,10 +274,11 @@ class MockWebSocket:
 # ---------------------------------------------------------------- state
 
 class MockState:
-    def __init__(self, fixtures, sim_seconds=6.0):
+    def __init__(self, fixtures, sim_seconds=6.0, mode="image"):
         self.lock = threading.Lock()
         self.fixtures = fixtures  # [(name, bytes), ...]
         self.sim_seconds = float(sim_seconds)
+        self.mode = mode
         self.sockets = []         # [MockWebSocket]
         self.history = []         # [item dict]（新→旧）
         self.prompts = {}         # pid -> item
@@ -336,7 +345,11 @@ class MockState:
             running = self.running
         payload = {
             "ok": True,
-            "comfy": True,
+            "comfy": self.mode == "image",
+            "chat": self.mode == "chat",
+            "mode": self.mode,
+            "target": self.mode,
+            "status": "ready",
             "gateway": GATEWAY_VERSION,
             "queue": {"running": running, "pending": 0},
             "device": DEVICE,
@@ -375,7 +388,11 @@ class MockState:
             n = self.prompt_counter
         pid = "mock-%04d" % n
         filename = "anima_%05d_.png" % (100 + n)
-        params = extract_params(prompt)
+        params = extract_params(prompt, body.get("extra_data"))
+        sampler_node = next((str(key) for key, node in prompt.items()
+                             if isinstance(node, dict) and node.get("class_type") in ("KSampler", "KSamplerAdvanced")), "7")
+        save_node = next((str(key) for key, node in prompt.items()
+                          if isinstance(node, dict) and node.get("class_type") == "SaveImage"), "9")
         item = {
             "prompt_id": pid,
             "status": "success",
@@ -385,11 +402,11 @@ class MockState:
         }
         with self.lock:
             self.running += 1
-        t = threading.Thread(target=self._simulate, args=(pid, item), daemon=True)
+        t = threading.Thread(target=self._simulate, args=(pid, item, sampler_node, save_node), daemon=True)
         t.start()
         return pid
 
-    def _simulate(self, pid, item):
+    def _simulate(self, pid, item, sampler_node, save_node):
         """按 --sim-seconds 模拟 ComfyUI 事件流（默认 6 秒），完成后把记录放进 history。"""
         steps = item["params"].get("steps") or 30
         steps = max(1, min(int(steps), 60))
@@ -398,52 +415,97 @@ class MockState:
             self.broadcast({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 1}}}})
             self.broadcast({"type": "execution_start", "data": {
                 "prompt_id": pid, "timestamp": int(time.time() * 1000)}})
-            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": "7"}})
+            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": sampler_node}})
             time.sleep(0.15)
             for i in range(1, steps + 1):
                 self.broadcast({"type": "progress", "data": {
-                    "prompt_id": pid, "node": "7", "value": i, "max": steps}})
+                    "prompt_id": pid, "node": sampler_node, "value": i, "max": steps}})
                 time.sleep(interval)
             image = item["images"][0]
             self.broadcast({"type": "executed", "data": {
-                "prompt_id": pid, "node": "9",
+                "prompt_id": pid, "node": save_node,
                 "output": {"images": [image]}}})
-            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": None}})
             with self.lock:
                 self.running = max(0, self.running - 1)
                 self.prompts[pid] = item
                 self.history.insert(0, item)
             self.broadcast({"type": "execution_success", "data": {"prompt_id": pid}})
+            self.broadcast({"type": "executing", "data": {"prompt_id": pid, "node": None}})
             self.broadcast({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 0}}}})
         except Exception:  # noqa: BLE001 - 模拟线程不允许拖垮网关
             with self.lock:
                 self.running = max(0, self.running - 1)
 
 
-def extract_params(prompt):
-    """从契约 §5 固定节点图里抽参数（与 colab/gateway.py 的 _history_params 对齐）。"""
+def extract_params(prompt, extra_data=None):
+    """按 class_type / 连接提取参数，并用 App 元数据补齐模型身份。"""
     params = {
-        "model": "", "positive": "", "negative": "",
-        "seed": 0, "steps": 0, "cfg": 0.0,
+        "model": "", "profileId": "", "workflowId": "", "artifact": "",
+        "textEncoder": "", "vae": "", "lora": None, "loraStrength": 1.0,
+        "positive": "", "negative": "", "seed": 0, "steps": 0, "cfg": 0.0,
         "sampler": "", "scheduler": "", "width": 0, "height": 0, "batch": 1,
     }
-    try:
-        unet = prompt.get("5", {}).get("inputs", {})
-        params["model"] = unet.get("unet_name", "") or ""
-        params["positive"] = prompt.get("3", {}).get("inputs", {}).get("text", "") or ""
-        params["negative"] = prompt.get("4", {}).get("inputs", {}).get("text", "") or ""
-        ks = prompt.get("7", {}).get("inputs", {})
-        params["seed"] = ks.get("seed") or 0
-        params["steps"] = ks.get("steps") or 0
-        params["cfg"] = ks.get("cfg") or 0.0
-        params["sampler"] = ks.get("sampler_name", "") or ""
-        params["scheduler"] = ks.get("scheduler", "") or ""
-        latent = prompt.get("6", {}).get("inputs", {})
-        params["width"] = latent.get("width") or 0
-        params["height"] = latent.get("height") or 0
-        params["batch"] = latent.get("batch_size") or 1
-    except (AttributeError, TypeError):
-        pass
+    nodes = {str(key): value for key, value in prompt.items()
+             if isinstance(value, dict) and isinstance(value.get("inputs"), dict)}
+
+    def linked(reference):
+        return nodes.get(str(reference[0])) if isinstance(reference, (list, tuple)) and reference else None
+
+    def first(types):
+        return next((node for node in nodes.values() if node.get("class_type") in types), None)
+
+    sampler_node = first(("KSampler", "KSamplerAdvanced"))
+    ks = sampler_node.get("inputs", {}) if sampler_node else {}
+    params.update({
+        "seed": ks.get("seed") or 0, "steps": ks.get("steps") or 0,
+        "cfg": ks.get("cfg") or 0.0, "sampler": ks.get("sampler_name", "") or "",
+        "scheduler": ks.get("scheduler", "") or "",
+    })
+    for key in ("positive", "negative"):
+        encoder = linked(ks.get(key))
+        if encoder and encoder.get("class_type") == "CLIPTextEncode":
+            params[key] = encoder.get("inputs", {}).get("text", "") or ""
+    latent = linked(ks.get("latent_image")) or first(("EmptyLatentImage", "EmptySD3LatentImage"))
+    if latent:
+        inputs = latent.get("inputs", {})
+        params.update({"width": inputs.get("width") or 0, "height": inputs.get("height") or 0,
+                       "batch": inputs.get("batch_size") or 1})
+    model_ref = ks.get("model")
+    seen = set()
+    while model_ref is not None:
+        node = linked(model_ref)
+        if node is None or str(model_ref[0]) in seen:
+            break
+        seen.add(str(model_ref[0]))
+        inputs = node.get("inputs", {})
+        class_type = node.get("class_type")
+        if class_type in ("LoraLoaderModelOnly", "LoraLoader"):
+            params["lora"] = inputs.get("lora_name") or None
+            params["loraStrength"] = inputs.get("strength_model", 1.0)
+            model_ref = inputs.get("model")
+            continue
+        if class_type == "UNETLoader":
+            params["model"] = inputs.get("unet_name", "") or ""
+        elif class_type in ("CheckpointLoaderSimple", "CheckpointLoader"):
+            params["model"] = inputs.get("ckpt_name", "") or ""
+        break
+    positive = linked(ks.get("positive"))
+    clip = linked(positive.get("inputs", {}).get("clip")) if positive else first(("CLIPLoader",))
+    if clip:
+        params["textEncoder"] = clip.get("inputs", {}).get("clip_name", "") or ""
+    decoder = first(("VAEDecode",))
+    vae = linked(decoder.get("inputs", {}).get("vae")) if decoder else first(("VAELoader",))
+    if vae:
+        params["vae"] = vae.get("inputs", {}).get("vae_name", "") or ""
+    metadata = extra_data.get("anima") if isinstance(extra_data, dict) else None
+    if isinstance(metadata, dict):
+        for key in ("profileId", "workflowId", "artifact", "textEncoder", "vae", "loraStrength"):
+            if key in metadata and metadata[key] is not None:
+                params[key] = metadata[key]
+        if "lora" in metadata:
+            params["lora"] = metadata.get("lora") or None
+        if metadata.get("artifact"):
+            params["model"] = metadata["artifact"]
     return params
 
 
@@ -574,10 +636,13 @@ class MockHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "items": len(self.state.history)})
             return
         if not self._authed():
+            self._read_body()
             self._err(401, "unauthorized")
             return
         raw = self._read_body()
-        if path in ("/prompt", "/anima/v1/prompt"):
+        if path == "/anima/v1/chat/completions":
+            self._handle_chat()
+        elif path in ("/prompt", "/anima/v1/prompt"):
             try:
                 body = json.loads(raw.decode("utf-8") or "{}")
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -596,6 +661,33 @@ class MockHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
         else:
             self._err(404, "not_found")
+
+    def _handle_chat(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        deltas = [
+            {"reasoning_content": "理解用户的问题并组织回答。"},
+            {"content": "你好！我是 Qwen3.8。"},
+            {"content": "我可以陪你讨论文案、学习、编程和日常问题。"},
+            {"content": "这段回复通过 SSE 分块发送，用来验证手机的流式聊天、停止和本地保存。"},
+        ]
+        try:
+            for delta in deltas:
+                event = "data: " + json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False) + "\n\n"
+                data = event.encode("utf-8")
+                self.wfile.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+                self.wfile.flush()
+                time.sleep(0.04)
+            data = b"data: [DONE]\n\n"
+            self.wfile.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        self.close_connection = True
 
     # ---- WebSocket upgrade ----
     def _handle_ws(self):
@@ -637,10 +729,12 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true", help="打印每个请求")
     parser.add_argument("--sim-seconds", type=float, default=6.0,
                         help="模拟生成耗时秒数（默认 6，便于截「生成中」进度卡）")
+    parser.add_argument("--mode", choices=("image", "chat"), default="image",
+                        help="模拟当前推理模式（默认 image）")
     args = parser.parse_args(argv)
 
     fixtures = load_fixtures(os.path.abspath(args.fixtures))
-    state = MockState(fixtures, sim_seconds=args.sim_seconds)
+    state = MockState(fixtures, sim_seconds=args.sim_seconds, mode=args.mode)
     server = ThreadingHTTPServer((args.host, args.port), MockHandler)
     server.daemon_threads = True
     server.mock_state = state  # type: ignore[attr-defined]

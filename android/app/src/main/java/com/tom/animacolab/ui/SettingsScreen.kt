@@ -85,6 +85,7 @@ import com.tom.animacolab.BuildConfig
 import com.tom.animacolab.UiState
 import com.tom.animacolab.colab.ColabAccelerator
 import com.tom.animacolab.colab.ColabSessionManager
+import com.tom.animacolab.colab.DeploymentTarget
 import com.tom.animacolab.data.ConnectionState
 import com.tom.animacolab.data.ThemeMode
 import com.tom.animacolab.ui.theme.AnimaShape
@@ -162,13 +163,13 @@ private fun heroState(state: UiState): HeroState {
             HeroState("准备中", StatusTone.Warning, "正在准备 Colab 会话…")
 
         is ColabSessionManager.State.Deploying ->
-            HeroState("部署中", StatusTone.Warning, session.stage.ifBlank { "正在部署 ComfyUI + Anima…" })
+            HeroState("部署中", StatusTone.Warning, session.stage.ifBlank { "正在部署${state.deployTarget.label}模式…" })
 
         is ColabSessionManager.State.Ready ->
             HeroState(
                 "已就绪",
                 StatusTone.Success,
-                "${session.device.ifBlank { state.colabAccelerator.label }} · " +
+                "${session.target.label} · ${session.device.ifBlank { state.colabAccelerator.label }} · " +
                     "已运行 ${elapsedMinutes(session.startedAtMs)} 分钟",
             )
 
@@ -247,10 +248,99 @@ private fun AcceleratorCard(
 }
 
 @Composable
+private fun DeploymentTargetCard(state: UiState, onSelect: (DeploymentTarget) -> Unit) {
+    ExpressiveCard {
+        Text(
+            "运行模式",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            "生图和聊天按需切换，已下载的模型会保留在本次 Colab 会话中",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(Spacing.sm))
+        SegmentedOptions(
+            options = DeploymentTarget.entries.map { it.label },
+            selectedIndex = state.deployTarget.ordinal,
+            onSelect = { onSelect(DeploymentTarget.entries[it]) },
+        )
+    }
+}
+
+@Composable
+private fun DeploymentModelCard(vm: AppViewModel, state: UiState) {
+    ExpressiveCard {
+        Text(
+            if (state.deployTarget == DeploymentTarget.Chat) "聊天模型" else "启动时安装的模型",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            if (state.deployTarget == DeploymentTarget.Chat) {
+                "独立多轮聊天，Qwen3.8 量化版需要 T4"
+            } else {
+                "只下载选中的权重及其依赖；其他已注册模型可手工安装到 ComfyUI"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(Spacing.sm))
+        if (state.deployTarget == DeploymentTarget.Chat) {
+            ChoiceChips(
+                options = state.chatPresets.filter { it.downloadable }.map {
+                    ChipOption(it.id, it.display)
+                },
+                selectedValue = state.chatModelId,
+                onSelect = vm::setChatModel,
+            )
+            val selected = state.chatPresets.firstOrNull { it.id == state.chatModelId }
+            if (selected != null) {
+                Spacer(Modifier.height(Spacing.sm))
+                val size = selected.artifacts.sumOf { it.minBytes } / 1024.0 / 1024.0 / 1024.0
+                Text(
+                    "${selected.desc} · 下载约 %.1f GB".format(size),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    state.modelCatalogError ?: "没有可自动部署的聊天模型",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        } else {
+            val models = state.presets.filter {
+                it.downloadable && state.colabAccelerator.id in it.accelerators
+            }
+            models.forEach { model ->
+                val size = model.artifacts.sumOf { it.minBytes } / 1024.0 / 1024.0 / 1024.0
+                SettingSwitchRow(
+                    title = model.display,
+                    description = "%s · 约 %.1f GB".format(model.modelFile.ifBlank { "模型及依赖" }, size),
+                    checked = model.id in state.deployModelIds,
+                    onCheckedChange = { enabled -> vm.setDeployModel(model.id, enabled) },
+                )
+            }
+            if (models.isEmpty()) {
+                Text(
+                    state.modelCatalogError ?: "当前设备没有可自动部署的模型",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ColabSection(vm: AppViewModel, state: UiState) {
     var showAllLogs by rememberSaveable { mutableStateOf(false) }
     var confirmStop by rememberSaveable { mutableStateOf(false) }
     var confirmLogout by rememberSaveable { mutableStateOf(false) }
+    var confirmChatT4 by rememberSaveable { mutableStateOf(false) }
 
     val container = MaterialTheme.colorScheme.primaryContainer
     val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
@@ -258,10 +348,25 @@ private fun ColabSection(vm: AppViewModel, state: UiState) {
     val hero = heroState(state)
 
     SectionLabel("Colab 一键启动")
+    DeploymentTargetCard(state, onSelect = { target ->
+        if (target == DeploymentTarget.Chat && state.colabAccelerator.isTpu) {
+            confirmChatT4 = true
+        } else {
+            vm.setDeployTarget(target)
+        }
+    })
+    Spacer(Modifier.height(Spacing.md))
     if (state.session is ColabSessionManager.State.Off ||
         state.session is ColabSessionManager.State.Failed
     ) {
         AcceleratorCard(state.colabAccelerator, onSelect = vm::setColabAccelerator)
+        Spacer(Modifier.height(Spacing.md))
+    }
+    if (state.session is ColabSessionManager.State.Off ||
+        state.session is ColabSessionManager.State.Failed ||
+        state.session is ColabSessionManager.State.Ready
+    ) {
+        DeploymentModelCard(vm, state)
         Spacer(Modifier.height(Spacing.md))
     }
     ExpressiveCard(shape = AnimaShape.hero, containerColor = container, contentColor = onContainer) {
@@ -318,7 +423,7 @@ private fun ColabSection(vm: AppViewModel, state: UiState) {
                 is ColabSessionManager.State.Deploying -> DeployingBody(vm, session)
                 is ColabSessionManager.State.Ready -> ReadyBody(vm, state, session, onStopClick = { confirmStop = true })
                 is ColabSessionManager.State.Failed -> FailedBody(vm, session)
-                ColabSessionManager.State.Off -> OffBody(vm, state.colabAccelerator)
+                ColabSessionManager.State.Off -> OffBody(vm, state)
             }
             val deploying = state.session is ColabSessionManager.State.Deploying
             val failed = state.session is ColabSessionManager.State.Failed
@@ -333,6 +438,18 @@ private fun ColabSection(vm: AppViewModel, state: UiState) {
         }
     }
 
+    if (confirmChatT4) {
+        ConfirmDialog(
+            title = "改用 T4 部署 AI 聊天？",
+            text = "Qwen3.8-27B 量化版需要 T4。确认后会停止当前 TPU 会话，创建 T4 会话并自动部署聊天服务。",
+            confirmLabel = "切换并部署",
+            onConfirm = {
+                confirmChatT4 = false
+                vm.confirmChatT4()
+            },
+            onDismiss = { confirmChatT4 = false },
+        )
+    }
     if (confirmStop) {
         ConfirmDialog(
             title = "停止 Colab 会话？",
@@ -394,7 +511,7 @@ private fun LoggedOutBody(vm: AppViewModel, quiet: Color, accelerator: ColabAcce
     var showLoginCode by rememberSaveable { mutableStateOf(false) }
     Text(
         "登录 Google 后，App 会自动创建 Colab ${accelerator.shortLabel}、" +
-            "部署 ComfyUI + Anima、自动完成配对，不用再打开 Colab 页面复制 PAIR。",
+            "部署所选模型与服务、自动完成配对，不用再打开 Colab 页面复制 PAIR。",
         style = MaterialTheme.typography.bodySmall,
         color = quiet,
         lineHeight = 18.sp,
@@ -474,14 +591,14 @@ private fun DeployingBody(vm: AppViewModel, session: ColabSessionManager.State.D
         Spacer(Modifier.width(Spacing.md))
         Column(Modifier.weight(1f)) {
             Text(
-                session.stage.ifBlank { "正在部署 ComfyUI + Anima…" },
+                session.stage.ifBlank { "正在部署所选模型与服务…" },
                 style = MaterialTheme.typography.bodyMedium,
                 color = onContainer,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                "首次约 3-5 分钟，可切到后台等待",
+                "首次耗时取决于所选模型，可切到后台等待",
                 style = MaterialTheme.typography.labelSmall,
                 color = onContainer.copy(alpha = 0.76f),
             )
@@ -529,8 +646,21 @@ private fun ReadyBody(
         session.device.ifBlank { state.info?.device ?: state.colabAccelerator.label },
     )
     HeroInfoRow("显存", vramText(state))
-    HeroInfoRow("队列", "运行 ${state.serverQueue.running} / 排队 ${state.serverQueue.pending}")
+    HeroInfoRow("模式", session.target.label)
+    if (session.target == DeploymentTarget.Image) {
+        HeroInfoRow("队列", "运行 ${state.serverQueue.running} / 排队 ${state.serverQueue.pending}")
+    }
     Spacer(Modifier.height(Spacing.md))
+    PrimaryActionButton(
+        text = if (session.target == state.deployTarget) {
+            "重新部署${state.deployTarget.label}"
+        } else {
+            "切换到${state.deployTarget.label}"
+        },
+        onClick = { vm.startDeployment(state.deployTarget) },
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Spacer(Modifier.height(Spacing.sm))
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
@@ -611,20 +741,27 @@ private fun FailedBody(vm: AppViewModel, session: ColabSessionManager.State.Fail
 
 /** Off：主操作一键启动。 */
 @Composable
-private fun OffBody(vm: AppViewModel, accelerator: ColabAccelerator) {
+private fun OffBody(vm: AppViewModel, state: UiState) {
+    val accelerator = state.colabAccelerator
     val quiet = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.76f)
     PrimaryActionButton(
-        text = "一键启动 Colab ${accelerator.shortLabel}",
+        text = if (state.deployTarget == DeploymentTarget.Chat) {
+            "一键部署 AI 聊天"
+        } else {
+            "一键启动 Colab ${accelerator.shortLabel}"
+        },
         onClick = vm::startColabSession,
         modifier = Modifier.fillMaxWidth(),
         icon = Icons.Outlined.RocketLaunch,
     )
     Spacer(Modifier.height(Spacing.sm))
     Text(
-        if (accelerator.isTpu) {
+        if (state.deployTarget == DeploymentTarget.Chat) {
+            "首次需下载约 13.1GB 量化模型并编译 llama.cpp；后续切换会直接复用文件。"
+        } else if (accelerator.isTpu) {
             "首次约 4-6 分钟（下载 5.3GB 模型 + TPU 补丁）；首张图还会先编译约 1 分钟。"
         } else {
-            "首次约 3-5 分钟（下载 5.3GB 模型）；同一会话里再启动几秒就能完成。"
+            "首次耗时取决于所选模型；MOSS 约下载 12GB，base 约 5.3GB。"
         },
         style = MaterialTheme.typography.labelSmall,
         color = quiet,
@@ -1005,9 +1142,9 @@ private fun UsageSection(onExportNotebook: () -> Unit) {
                 Spacer(Modifier.height(Spacing.xs))
                 HelpBody(
                     "1. 点「登录 Google」完成一次授权。\n" +
-                        "2. 点「一键启动 Colab」，App 自动创建会话、部署 ComfyUI + Anima、自动配对（首次 3-5 分钟）。\n" +
-                        "3. 回生成页出图；App 每 4 分钟自动保活。\n" +
-                        "4. 不用时点「停止会话」释放（也可以直接放着，Colab 到时会自动回收）。",
+                        "2. 选择生图 / AI 聊天、模型和设备，点一键部署，App 自动创建会话并配对。\n" +
+                        "3. 生图回生成页，聊天打开底部「聊天」；模式切换会复用 PAIR 与模型缓存。\n" +
+                        "4. App 每 4 分钟自动保活；不用时点「停止会话」释放。",
                 )
                 Spacer(Modifier.height(Spacing.sm))
                 HelpBlockTitle("备用：手动配对")
@@ -1082,7 +1219,9 @@ private fun AboutSection() {
         )
         Spacer(Modifier.height(Spacing.xs))
         Text(
-            "Anima 2B（Cosmos-Predict2 架构）+ Qwen3-0.6B 文本编码器 + Qwen-Image VAE。" +
+            "默认生图为 Anima 2B + Qwen3-0.6B 文本编码器 + Qwen-Image VAE；" +
+                "T4 还可部署 MOSS-Image-SFT 与 Qwen3.8-27B 独立聊天。" +
+                "模型目录声明权重、依赖和工作流，实际可选生图模型以服务器已安装内容为准。" +
                 "T4 用 fp16，TPU v5e1 用 bf16（需给 ComfyUI 打设备补丁）。" +
                 "一键模式的 Colab 协议（OAuth / assignments / Jupyter kernel）移植自 Google 开源的 google-colab-cli。",
             style = MaterialTheme.typography.bodySmall,
@@ -1175,7 +1314,7 @@ private fun HeroOutlinedButton(
 
 /** 破坏性操作二次确认。 */
 @Composable
-private fun ConfirmDialog(
+internal fun ConfirmDialog(
     title: String,
     text: String,
     confirmLabel: String,

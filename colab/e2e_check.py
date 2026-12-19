@@ -10,6 +10,8 @@ Usage:
     python3 colab/e2e_check.py --pair 'https://xxx.trycloudflare.com|token'
     python3 colab/e2e_check.py --url https://xxx.trycloudflare.com --token xxx
     python3 colab/e2e_check.py --pair-file /tmp/anima_pair.txt --proxy http://127.0.0.1:7890
+    python3 colab/e2e_check.py --pair-file /tmp/anima_pair.txt --model-id moss-sft
+    python3 colab/e2e_check.py --pair-file /tmp/anima_pair.txt --target chat
 
 Environment: needs `requests` and `websockets` (pip install requests websockets).
 Downloaded PNG lands in outputs/e2e_<timestamp>.png (gitignored) and a JSON summary
@@ -17,6 +19,7 @@ is printed at the end (also written next to the PNG).
 """
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -53,6 +56,29 @@ GRAPH = {
     "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "anima-e2e", "images": ["8", 0]}},
 }
 
+MOSS_GRAPH = {
+    "1": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+                                                 "type": "moss_image", "device": "default"}},
+    "2": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae_small.safetensors"}},
+    "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 0]}},
+    "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
+                                                 "clip": ["1", 0]}},
+    "5": {"class_type": "UNETLoader", "inputs": {"unet_name": "moss_image_sft_int8_convrot.safetensors",
+                                                 "weight_dtype": "default"}},
+    "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+    "7": {"class_type": "KSampler", "inputs": {
+        "seed": 424242, "steps": 25, "cfg": 2.5, "sampler_name": "er_sde", "scheduler": "simple",
+        "denoise": 1.0, "model": ["10", 0], "positive": ["3", 0], "negative": ["4", 0],
+        "latent_image": ["6", 0],
+    }},
+    "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["2", 0]}},
+    "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "anima-e2e-moss", "images": ["8", 0]}},
+    "10": {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {
+        "double_layers": "", "single_layers": "22", "start_percent": 0.0, "end_percent": 0.5,
+        "model": ["5", 0],
+    }},
+}
+
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 results = {}
 
@@ -73,7 +99,29 @@ def main(argv=None):
     parser.add_argument("--out-dir", default="outputs")
     parser.add_argument("--ws-timeout", type=float, default=300.0)
     parser.add_argument("--seed", type=int, default=424242)
+    parser.add_argument("--target", choices=("image", "chat"), default="image")
+    parser.add_argument("--model-id", default="base", help="base 或 moss-sft")
+    parser.add_argument("--model")
+    parser.add_argument("--text-encoder")
+    parser.add_argument("--vae")
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--cfg", type=float)
+    parser.add_argument("--chat-prompt", default="你好，请用两点介绍你自己")
+    parser.add_argument("--sampler", default="er_sde")
+    parser.add_argument("--scheduler", default="simple")
     args = parser.parse_args(argv)
+    if args.target == "image" and args.model_id == "moss-sft":
+        args.model = args.model or "moss_image_sft_int8_convrot.safetensors"
+        args.text_encoder = args.text_encoder or "qwen3.5_9b_w4a8_gptq.safetensors"
+        args.vae = args.vae or "flux2-vae_small.safetensors"
+        args.steps = args.steps or 25
+        args.cfg = args.cfg or 2.5
+    else:
+        args.model = args.model or "anima-base-v1.0.safetensors"
+        args.text_encoder = args.text_encoder or "qwen_3_06b_base.safetensors"
+        args.vae = args.vae or "qwen_image_vae.safetensors"
+        args.steps = args.steps or 30
+        args.cfg = args.cfg or 4.5
 
     url, token = args.url, args.token
     pair_line = args.pair or ""
@@ -96,8 +144,11 @@ def main(argv=None):
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    summary = {"url": url, "started": stamp, "proxy": args.proxy}
+    summary = {"url": url, "started": stamp, "proxy": args.proxy, "target": args.target}
     started = time.time()
+    if args.target == "chat":
+        return run_chat(session, url, token, args.chat_prompt, proxies, headers,
+                        summary, out_dir, stamp, started)
 
     def get(path, expect=200, **kwargs):
         return session.get(url + path, headers=headers, proxies=proxies,
@@ -130,7 +181,7 @@ def main(argv=None):
     resp = get("/anima/v1/info", timeout=60)
     info = resp.json() if resp.status_code == 200 else {}
     unet_names = [u.get("name") for u in info.get("unets", [])]
-    record("info", resp.status_code == 200 and "anima-base-v1.0.safetensors" in unet_names,
+    record("info", resp.status_code == 200 and args.model in unet_names,
            "unets=%s defaults=%s" % (unet_names, info.get("defaults")))
     sampler_ok = info.get("samplers") and "er_sde" in info.get("samplers")
     record("info_samplers", bool(sampler_ok), info.get("samplers"))
@@ -147,11 +198,23 @@ def main(argv=None):
     summary["queue"] = queue
 
     # ---- 5. POST /prompt --------------------------------------------------
-    print("== 5. POST /prompt (base, 30 steps, CFG 4.5, 1024x1024)")
+    print("== 5. POST /prompt (%s, %d steps, CFG %s, 1024x1024)" % (args.model, args.steps, args.cfg))
     client_id = str(uuid.uuid4())
-    graph = json.loads(json.dumps(GRAPH))
-    graph["7"]["inputs"]["seed"] = args.seed
-    payload = {"prompt": graph, "client_id": client_id}
+    graph = json.loads(json.dumps(MOSS_GRAPH if args.model_id == "moss-sft" else GRAPH))
+    if args.model_id == "moss-sft":
+        graph["3"]["inputs"]["text"] = (
+            "一张简洁的中文咖啡店海报，奶油色背景，中央是一杯热拿铁，"
+            "顶部清晰写着‘周末咖啡时光’，底部写着‘第二杯半价’"
+        )
+    graph["1"]["inputs"]["clip_name"] = args.text_encoder
+    graph["2"]["inputs"]["vae_name"] = args.vae
+    graph["5"]["inputs"]["unet_name"] = args.model
+    graph["7"]["inputs"].update({"seed": args.seed, "steps": args.steps, "cfg": args.cfg,
+                                 "sampler_name": args.sampler, "scheduler": args.scheduler})
+    workflow_id = "moss-image-v1" if args.model_id == "moss-sft" else "anima-qwen-v1"
+    metadata = {"profileId": args.model_id, "workflowId": workflow_id, "artifact": args.model,
+                "textEncoder": args.text_encoder, "vae": args.vae, "lora": "", "loraStrength": 1.0}
+    payload = {"prompt": graph, "client_id": client_id, "extra_data": {"anima": metadata}}
     submit_at = time.time()
     resp = session.post(url + "/prompt", json=payload, headers=headers, proxies=proxies, timeout=60)
     prompt_resp = {}
@@ -202,8 +265,9 @@ def main(argv=None):
            "%.1fs since submit" % (time.time() - poll_started) if item else "timeout")
     summary["history_item"] = item
     params = (item or {}).get("params") or {}
-    expected = {"model": "anima-base-v1.0.safetensors", "steps": 30, "cfg": 4.5,
-                "sampler": "er_sde", "scheduler": "simple", "width": 1024, "height": 1024,
+    expected = {"model": args.model, "profileId": args.model_id, "artifact": args.model,
+                "textEncoder": args.text_encoder, "vae": args.vae, "steps": args.steps, "cfg": args.cfg,
+                "sampler": args.sampler, "scheduler": args.scheduler, "width": 1024, "height": 1024,
                 "seed": args.seed}
     mismatched = {k: (params.get(k), v) for k, v in expected.items() if params.get(k) != v}
     record("history_params", not mismatched, mismatched or "exact match, batch=%s"
@@ -254,6 +318,76 @@ def main(argv=None):
     return finish(summary, out_dir, stamp, started)
 
 
+def run_chat(session, url, token, prompt, proxies, headers, summary, out_dir, stamp, started):
+    print("== chat: health / auth / two streaming turns")
+    resp = session.get(url + "/anima/v1/health", proxies=proxies, timeout=30)
+    health = resp.json() if resp.status_code == 200 else {}
+    record("chat_health_public", resp.status_code == 200 and health.get("chat") is True,
+           "HTTP %s mode=%s" % (resp.status_code, health.get("mode")))
+    resp = session.get(url + "/anima/v1/health", headers=headers, proxies=proxies, timeout=30)
+    health = resp.json() if resp.status_code == 200 else {}
+    record("chat_health_token", resp.status_code == 200 and health.get("chat") is True
+           and health.get("mode") == "chat", health)
+    unauthorized = session.post(url + "/anima/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "hello"}],
+    }, proxies=proxies, timeout=30)
+    unauthorized_body = unauthorized.text
+    unauthorized.close()
+    record("chat_error_401", unauthorized.status_code == 401, "HTTP %s" % unauthorized.status_code)
+    if not health.get("chat"):
+        return finish(summary, out_dir, stamp, started)
+
+    messages = []
+    answers = []
+    for turn, text in enumerate((prompt, "请用一句话概括你上一轮回答的要点"), 1):
+        messages.append({"role": "user", "content": text})
+        answer = ""
+        chunks = 0
+        first_token = None
+        submit_at = time.time()
+        try:
+            with session.post(
+                url + "/anima/v1/chat/completions",
+                json={"messages": messages, "max_tokens": 256},
+                headers={**headers, "Accept": "text/event-stream"},
+                proxies=proxies, stream=True, timeout=(30, 600),
+            ) as response:
+                if response.status_code != 200:
+                    record("chat_turn_%d" % turn, False,
+                           "HTTP %s %s" % (response.status_code, response.text[:300]))
+                    return finish(summary, out_dir, stamp, started)
+                for line in response.iter_lines(decode_unicode=True):
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        payload = json.loads(data)
+                    except ValueError:
+                        continue
+                    delta = (payload.get("choices") or [{}])[0].get("delta") or {}
+                    content = delta.get("content") or ""
+                    if content:
+                        if first_token is None:
+                            first_token = time.time() - submit_at
+                        answer += content
+                        chunks += 1
+            record("chat_turn_%d" % turn, bool(answer),
+                   "chunks=%d first_token=%ss chars=%d" %
+                   (chunks, round(first_token or 0.0, 2), len(answer)))
+            answers.append({"turn": turn, "answer": answer, "chunks": chunks,
+                            "first_token_seconds": first_token})
+            messages.append({"role": "assistant", "content": answer})
+        except requests.RequestException as exc:
+            record("chat_turn_%d" % turn, False, repr(exc))
+            return finish(summary, out_dir, stamp, started)
+    record("chat_multi_turn", len(messages) == 4 and all(item["answer"] for item in answers),
+           "messages=%d" % len(messages))
+    summary["chat"] = answers
+    return finish(summary, out_dir, stamp, started)
+
+
 def run_ws(args, url, token, client_id, prompt_id):
     """Connect to WS /ws and collect ComfyUI events until execution ends."""
     if websockets is None:
@@ -269,10 +403,17 @@ def run_ws(args, url, token, client_id, prompt_id):
               "execution_success": False, "error": None}
 
     async def collect():
-        async with websockets.connect(
-            ws_url, additional_headers=headers, proxy=proxy_arg,
-            open_timeout=30, ping_interval=20, max_size=None,
-        ) as ws:
+        parameters = inspect.signature(websockets.connect).parameters
+        header_arg = "additional_headers" if "additional_headers" in parameters else "extra_headers"
+        options = {header_arg: headers, "open_timeout": 30,
+                   "ping_interval": 20, "max_size": None}
+        if proxy_arg:
+            if "proxy" in parameters:
+                options["proxy"] = proxy_arg
+            else:
+                os.environ.setdefault("HTTPS_PROXY", proxy_arg)
+                os.environ.setdefault("HTTP_PROXY", proxy_arg)
+        async with websockets.connect(ws_url, **options) as ws:
             while True:
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=args.ws_timeout)

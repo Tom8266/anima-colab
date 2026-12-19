@@ -1,7 +1,7 @@
-# Anima × Colab T4 / TPU v5e1 服务端使用说明（手机端独立方案）
+# Anima / MOSS / Qwen × Colab 使用说明（手机端独立方案）
 
-本文面向**使用者**（手机党）：把 Colab（T4 GPU 或 TPU v5e1）变成自己的 Anima 出图服务器，App 通过 Cloudflare
-快速隧道连接，不依赖电脑、不需要搬 ComfyUI 前端。
+本文面向**使用者**（手机党）：把 Colab 变成自己的 Anima / MOSS 出图服务器或 Qwen 聊天服务器，App 通过 Cloudflare
+快速隧道连接，不依赖电脑、不需要搬 ComfyUI 前端。生图支持 T4 GPU 或 TPU v5e1；MOSS 与 Qwen 聊天首版使用 T4。
 
 - 服务端实现：`colab/deploy_script.py`（App 一键部署载荷）、`colab/anima_colab.ipynb`（备用一键 notebook）、`colab/gateway.py`（token 鉴权网关）
 - 契约：`docs/contract.md`（App ⇄ 网关 ⇄ ComfyUI，接口以它为准）
@@ -17,17 +17,38 @@
 本文第 2、3 节讲手动模式；一键模式的协议/实现细节见
 [`../colab/PHONE_BOOTSTRAP.md`](../colab/PHONE_BOOTSTRAP.md)。
 
+## 0.1 MOSS 生图与 Qwen 聊天
+
+### MOSS-Image-SFT（T4）
+
+1. 设置页「运行模式」选 **生图**，运行设备选 **T4 GPU**。
+2. 在模型列表勾选 **MOSS-Image-SFT**，点一键启动；已有会话时点 **切换到生图**。
+3. 回生成页选择 MOSS。默认 25 步 / CFG 2.5 / `er_sde` / `simple`，支持自然语言长提示词，也可把官方 JSON Layout 粘到正向提示词。
+4. 首次下载 DiT int8 + Qwen3.5-9B W4A8 + FLUX.2 small VAE，约 12GB；默认分辨率 1024×1024，也提供约 1MP 的横图与竖图。
+
+### Qwen3.8-27B 独立聊天（T4）
+
+1. 设置页「运行模式」选 **AI 聊天**，选择 Qwen3.8-27B 后点一键部署；也可直接到底部「聊天」页点部署入口。
+2. 首次需下载约 13.1GB 的 UD-Q3_K_XL GGUF 并编译 llama.cpp。服务就绪后即可多轮对话、流式查看回答、停止、重试或清空；最近对话保存在手机本机。
+3. 初始上下文为 4K，生图与聊天按模式互斥运行。切换时复用同一 Colab 会话、PAIR 和已经下载的文件，不需要重新配对或重下另一模型。
+4. 当前是 TPU 会话时，App 会在确认后停止该会话并改用 T4 部署聊天。
+
+备用 notebook 默认 `ANIMA_DEPLOY_TARGET=image`。手工使用时可在公共配置 cell 顶部设置
+`os.environ["ANIMA_DEPLOY_TARGET"] = "chat"`（或 `"image"`），再全部运行；聊天可用
+`os.environ["ANIMA_MODEL_IDS"] = '["qwen3.8-27b"]'` 指定模型。
+
 ## 1. 原理（30 秒版）
 
 ```
 手机 Anima App ──HTTPS/WSS──> xxx.trycloudflare.com（Cloudflare 快速隧道）──> Colab VM
                                                     ├─ gateway.py  127.0.0.1:8081（Bearer token 鉴权）
-                                                    └─ ComfyUI     127.0.0.1:8188（只装 anima-base-v1.0）
+                                                    ├─ ComfyUI     127.0.0.1:8188（Anima / MOSS 生图）
+                                                    └─ llama.cpp   127.0.0.1:8000（Qwen3.8 聊天）
 ```
 
 - ComfyUI 只监听 VM 本机，公网只暴露带 token 的网关；网关只放行 App 需要的接口。
 - 每次会话 token 随机生成（`secrets.token_urlsafe(24)`），不写死、不进日志。
-- 只下载 3 个文件：`anima-base-v1.0.safetensors`（3.9G）+ `qwen_3_06b_base.safetensors`（1.2G）
+- 默认下载 3 个文件：`anima-base-v1.0.safetensors`（3.9G）+ `qwen_3_06b_base.safetensors`（1.2G）
   + `qwen_image_vae.safetensors`（243M），共约 5.3GB。
 - T4 用 fp16（`--force-fp16`）；TPU v5e1 用 bf16（`--bf16-unet`，部署时自动打 11 处 ComfyUI 设备补丁）。
 
@@ -98,11 +119,12 @@
 | ComfyUI 启动超时 | 看 cell 输出的 `/content/comfy.log` 尾部：常见是模型没下完（重跑步骤 2/4-B）或显存被别的进程占用（重启运行时）。 |
 | 出图卡住 / 超过 3 分钟没结果 | 手机端取消后 `POST /anima/v1/interrupt`，或重连 WS；服务端 `GET /anima/v1/queue` 可看排队。 |
 | 生成很慢 | T4 上 base 30 步 CFG 4.5 约 65-90 秒属正常；App 端别把超时设太短。 |
-| 想换模型（turbo/aesthetic） | v1 只部署 base；`/anima/v1/info` 会告诉 App 实际可用模型。扩展部署需改 notebook（见 `colab/README.md` 开发者部分）。 |
+| 想换模型（turbo/aesthetic/MOSS） | 启动前在设置页选择具有下载配置的模型；其他变体可手工放入 ComfyUI。`/anima/v1/info` 会告诉 App 实际可用模型，扩展方法见 `colab/README.md`。 |
+| 聊天启动慢或失败 | 首次包含 13.1GB 下载和 llama.cpp 编译；查看 `/content/llama.log`。显存不足时脚本会减少 GPU 分层重试，仍失败则重启会话释放显存。 |
 
 ## 7. 安全与合规
 
-- 公网只暴露网关 `8081`，ComfyUI `8188` 仅监听 `127.0.0.1`；所有业务接口都必须
+- 公网只暴露网关 `8081`，ComfyUI `8188` 与 llama.cpp `8000` 仅监听 `127.0.0.1`；所有业务接口都必须
   `Authorization: Bearer <token>`，只有 `/anima/v1/health` 免 token（不泄露模型信息）。
 - token 每次新会话随机生成，只出现在 notebook 最终输出和 `/content/anima_token.txt`（600 权限），
   不会写进网关/ComfyUI 日志。

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Anima Gateway: token-auth reverse proxy for ComfyUI (contract v1).
+"""Anima Gateway: token-auth reverse proxy for ComfyUI and llama.cpp.
 
 Exposes only the endpoints the Android App needs, on 127.0.0.1:8081.
 Public traffic arrives through a Cloudflare quick tunnel:
 
     App --HTTPS/WSS--> cloudflared --HTTP/WS--> gateway:8081 --> ComfyUI:8188
+                                                           --> llama.cpp:8000
 
 Run:  python gateway.py --token <random> [--port 8081] [--comfy http://127.0.0.1:8188]
 
@@ -27,15 +28,18 @@ except ImportError:  # pragma: no cover - the notebook installs it first
     sys.stderr.write("aiohttp is required: python -m pip install aiohttp\n")
     raise
 
-GATEWAY_VERSION = "0.1.0"
+GATEWAY_VERSION = "0.2.0"
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFY_ROOT = os.environ.get("COMFY_ROOT", "/content/ComfyUI")
+LLAMA = os.environ.get("LLAMA_URL", "http://127.0.0.1:8000").rstrip("/")
+RUNTIME_STATE = os.environ.get("ANIMA_RUNTIME_STATE", "/content/anima_runtime.json")
 TOKEN = ""
 HEALTH_PATH = "/anima/v1/health"
 
 # name -> model sub directory, used to report accurate file sizes
 SIZE_DIRS = {
     "diffusion_models": "diffusion_models",
+    "checkpoints": "checkpoints",
     "text_encoders": "text_encoders",
     "vae": "vae",
     "loras": "loras",
@@ -147,10 +151,17 @@ def _comfy_error(resp):
         return _err(502, "comfy_unreachable")
 
 
-def _history_params(prompt_nodes):
-    """Extract generation params from the fixed contract v1 node graph."""
+def _history_params(prompt_nodes, extra_data=None):
+    """Extract generation params by node types and links, with optional App metadata."""
     params = {
         "model": "",
+        "profileId": "",
+        "workflowId": "",
+        "artifact": "",
+        "textEncoder": "",
+        "vae": "",
+        "lora": None,
+        "loraStrength": 1.0,
         "positive": "",
         "negative": "",
         "seed": None,
@@ -162,25 +173,101 @@ def _history_params(prompt_nodes):
         "height": None,
         "batch": None,
     }
-    if not isinstance(prompt_nodes, dict):
-        return params
-    try:
-        unet = prompt_nodes.get("5", {}).get("inputs", {})
-        params["model"] = unet.get("unet_name", "") or ""
-        params["positive"] = prompt_nodes.get("3", {}).get("inputs", {}).get("text", "") or ""
-        params["negative"] = prompt_nodes.get("4", {}).get("inputs", {}).get("text", "") or ""
-        ks = prompt_nodes.get("7", {}).get("inputs", {})
+    if isinstance(prompt_nodes, dict):
+        nodes = {
+            str(node_id): node for node_id, node in prompt_nodes.items()
+            if isinstance(node, dict) and isinstance(node.get("inputs"), dict)
+        }
+
+        def linked_node(reference):
+            if isinstance(reference, (list, tuple)) and reference:
+                return nodes.get(str(reference[0]))
+            return None
+
+        def first_node(class_types):
+            return next((node for node in nodes.values()
+                         if node.get("class_type") in class_types), None)
+
+        sampler_node = first_node(("KSampler", "KSamplerAdvanced"))
+        ks = sampler_node.get("inputs", {}) if sampler_node else {}
         params["seed"] = ks.get("seed")
         params["steps"] = ks.get("steps")
         params["cfg"] = ks.get("cfg")
         params["sampler"] = ks.get("sampler_name", "") or ""
         params["scheduler"] = ks.get("scheduler", "") or ""
-        latent = prompt_nodes.get("6", {}).get("inputs", {})
+
+        for key, target in (("positive", "positive"), ("negative", "negative")):
+            encoder = linked_node(ks.get(key))
+            if encoder is None or encoder.get("class_type") != "CLIPTextEncode":
+                encoder = first_node(("CLIPTextEncode",))
+                if target == "negative" and encoder is not None:
+                    encoders = [node for node in nodes.values()
+                                if node.get("class_type") == "CLIPTextEncode"]
+                    if len(encoders) > 1:
+                        encoder = encoders[1]
+            if encoder:
+                params[target] = encoder.get("inputs", {}).get("text", "") or ""
+
+        latent_node = linked_node(ks.get("latent_image"))
+        if latent_node is None:
+            latent_node = first_node(("EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage"))
+        latent = latent_node.get("inputs", {}) if latent_node else {}
         params["width"] = latent.get("width")
         params["height"] = latent.get("height")
-        params["batch"] = latent.get("batch_size")
-    except (AttributeError, TypeError):
-        pass
+        params["batch"] = latent.get("batch_size", latent.get("batch"))
+
+        seen = set()
+        model_ref = ks.get("model")
+        while model_ref is not None:
+            model_node = linked_node(model_ref)
+            if model_node is None:
+                break
+            node_id = str(model_ref[0])
+            if node_id in seen:
+                break
+            seen.add(node_id)
+            inputs = model_node.get("inputs", {})
+            class_type = model_node.get("class_type")
+            if class_type in ("LoraLoaderModelOnly", "LoraLoader"):
+                if params["lora"] is None:
+                    params["lora"] = inputs.get("lora_name") or None
+                    params["loraStrength"] = inputs.get("strength_model", 1.0)
+                model_ref = inputs.get("model")
+                continue
+            if class_type in ("SkipLayerGuidanceDiTSimple", "SkipLayerGuidanceDiT",
+                              "ModelSamplingAuraFlow", "ModelSamplingFlux"):
+                model_ref = inputs.get("model")
+                continue
+            if class_type == "UNETLoader":
+                params["model"] = inputs.get("unet_name", "") or ""
+            elif class_type in ("CheckpointLoaderSimple", "CheckpointLoader"):
+                params["model"] = inputs.get("ckpt_name", "") or ""
+            break
+
+        positive_node = linked_node(ks.get("positive"))
+        clip_node = linked_node(positive_node.get("inputs", {}).get("clip")) if positive_node else None
+        if clip_node is None:
+            clip_node = first_node(("CLIPLoader",))
+        if clip_node:
+            clip_inputs = clip_node.get("inputs", {})
+            params["textEncoder"] = clip_inputs.get("clip_name", clip_inputs.get("clip_name1", "")) or ""
+
+        decoder = first_node(("VAEDecode",))
+        vae_node = linked_node(decoder.get("inputs", {}).get("vae")) if decoder else None
+        if vae_node is None:
+            vae_node = first_node(("VAELoader",))
+        if vae_node:
+            params["vae"] = vae_node.get("inputs", {}).get("vae_name", "") or ""
+
+    metadata = extra_data.get("anima") if isinstance(extra_data, dict) else None
+    if isinstance(metadata, dict):
+        for key in ("profileId", "workflowId", "artifact", "textEncoder", "vae", "loraStrength"):
+            if key in metadata and metadata[key] is not None:
+                params[key] = metadata[key]
+        if "lora" in metadata:
+            params["lora"] = metadata.get("lora") or None
+        if metadata.get("artifact"):
+            params["model"] = metadata["artifact"]
     return params
 
 
@@ -210,10 +297,13 @@ def _history_item(prompt_id, record):
         return None
 
     prompt_nodes = {}
+    extra_data = {}
     prompt_meta = record.get("prompt")
     if isinstance(prompt_meta, list) and len(prompt_meta) >= 3:
         if isinstance(prompt_meta[2], dict):
             prompt_nodes = prompt_meta[2]
+        if len(prompt_meta) >= 4 and isinstance(prompt_meta[3], dict):
+            extra_data = prompt_meta[3]
 
     created = 0
     status = record.get("status") or {}
@@ -239,7 +329,7 @@ def _history_item(prompt_id, record):
         "status": state,
         "images": images,
         "created": created,
-        "params": _history_params(prompt_nodes),
+        "params": _history_params(prompt_nodes, extra_data),
     }
 
 
@@ -250,6 +340,26 @@ async def _probe_system_stats(session):
         return None
 
 
+def _runtime_state():
+    try:
+        with open(RUNTIME_STATE, "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+async def _probe_chat(session):
+    try:
+        async with session.get(LLAMA + "/health", timeout=ClientTimeout(total=3.0)) as response:
+            if response.status != 200:
+                return False
+            payload = await response.json(content_type=None)
+            return payload.get("status") in ("ok", "ready") or payload.get("ok") is True
+    except (ClientError, asyncio.TimeoutError, OSError, ValueError):
+        return False
+
+
 # ---------------------------------------------------------------- auth
 
 
@@ -258,7 +368,9 @@ async def auth_middleware(request, handler):
     if request.path == HEALTH_PATH:
         return await handler(request)
     if not _authed(request):
-        return _err(401, "unauthorized")
+        response = _err(401, "unauthorized")
+        response.headers["Connection"] = "close"
+        return response
     return await handler(request)
 
 
@@ -268,41 +380,50 @@ async def auth_middleware(request, handler):
 async def handle_health(request):
     session = request.app["session"]
     authed = _authed(request)
+    state = _runtime_state()
+    ready_target = state.get("target") if state.get("status") == "ready" else ""
     payload = {
         "ok": True,
         "comfy": False,
+        "chat": False,
+        "mode": ready_target or "switching",
+        "target": state.get("target") or "",
+        "status": state.get("status") or "",
         "gateway": GATEWAY_VERSION,
         "queue": {"running": 0, "pending": 0},
         "device": _device_cache["name"],
         "vram_total_gb": _device_cache["vram_total_gb"],
     }
-    # The App uses /health (also without token) to tell whether ComfyUI is
-    # ready, so probe it for everyone; the queue (prompt ids) stays token-only.
-    stats = await _probe_system_stats(session)
-    if stats is None:
-        return web.json_response(payload)
-    payload["comfy"] = True
-    devices = stats.get("devices") or []
-    if devices and isinstance(devices[0], dict):
-        cleaned = _clean_device_name(devices[0].get("name"))
-        if cleaned:
-            if cleaned.lower() == "tpu" and DEVICE_LABEL:
-                cleaned = DEVICE_LABEL
-            payload["device"] = cleaned
-            # /info 只读 _device_cache；TPU 没有 nvidia-smi，必须在这里回填。
-            _device_cache["name"] = cleaned
-        vram = devices[0].get("vram_total")
-        if isinstance(vram, (int, float)) and vram > 0:
-            payload["vram_total_gb"] = round(vram / 1024 ** 3, 1)
-            _device_cache["vram_total_gb"] = payload["vram_total_gb"]
-    if authed:
-        try:
-            queue = await _fetch_json(session, "/queue", timeout=3.0)
-            running = [item[1] for item in queue.get("queue_running") or [] if len(item) > 1]
-            pending = [item[1] for item in queue.get("queue_pending") or [] if len(item) > 1]
-            payload["queue"] = {"running": running, "pending": pending}
-        except Exception:
-            pass
+    stats, chat_ready = await asyncio.gather(
+        _probe_system_stats(session), _probe_chat(session)
+    )
+    payload["chat"] = chat_ready
+    if stats is not None:
+        payload["comfy"] = True
+        if not state:
+            payload.update({"mode": "image", "target": "image", "status": "ready"})
+        devices = stats.get("devices") or []
+        if devices and isinstance(devices[0], dict):
+            cleaned = _clean_device_name(devices[0].get("name"))
+            if cleaned:
+                if cleaned.lower() == "tpu" and DEVICE_LABEL:
+                    cleaned = DEVICE_LABEL
+                payload["device"] = cleaned
+                _device_cache["name"] = cleaned
+            vram = devices[0].get("vram_total")
+            if isinstance(vram, (int, float)) and vram > 0:
+                payload["vram_total_gb"] = round(vram / 1024 ** 3, 1)
+                _device_cache["vram_total_gb"] = payload["vram_total_gb"]
+        if authed:
+            try:
+                queue = await _fetch_json(session, "/queue", timeout=3.0)
+                running = [item[1] for item in queue.get("queue_running") or [] if len(item) > 1]
+                pending = [item[1] for item in queue.get("queue_pending") or [] if len(item) > 1]
+                payload["queue"] = {"running": running, "pending": pending}
+            except Exception:
+                pass
+    elif chat_ready and not state:
+        payload.update({"mode": "chat", "target": "chat", "status": "ready"})
     return web.json_response(payload)
 
 
@@ -316,6 +437,7 @@ async def handle_info(request):
         return _err(502, "comfy_unreachable")
 
     unets = _collect(info, ["UNETLoader"], "unet_name")
+    checkpoints = _collect(info, ["CheckpointLoaderSimple", "CheckpointLoader"], "ckpt_name")
     loras = _collect(info, ["LoraLoaderModelOnly", "LoraLoader"], "lora_name")
     vaes = _collect(info, ["VAELoader"], "vae_name")
     text_encoders = _collect(info, ["CLIPLoader"], "clip_name")
@@ -339,6 +461,7 @@ async def handle_info(request):
         {
             "ok": True,
             "unets": [{"name": n, "size_gb": _size_gb("diffusion_models", n)} for n in unets],
+            "checkpoints": [{"name": n, "size_gb": _size_gb("checkpoints", n)} for n in checkpoints],
             "loras": [{"name": n, "size_gb": _size_gb("loras", n)} for n in loras],
             "vaes": [{"name": n} for n in vaes],
             "text_encoders": [{"name": n} for n in text_encoders],
@@ -501,6 +624,85 @@ async def handle_view(request):
         upstream.release()
 
 
+async def handle_chat_completions(request):
+    try:
+        raw = await request.read()
+        if len(raw) > 256 * 1024:
+            return _err(413, "chat_request_too_large")
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("payload")
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not 1 <= len(messages) <= 40:
+            raise ValueError("messages")
+        clean_messages = []
+        total_chars = 0
+        for message in messages:
+            if not isinstance(message, dict):
+                raise ValueError("message")
+            role = message.get("role")
+            content = message.get("content")
+            if role not in ("system", "user", "assistant") or not isinstance(content, str):
+                raise ValueError("message")
+            if role != "assistant" and not content.strip():
+                raise ValueError("content")
+            total_chars += len(content)
+            clean_messages.append({"role": role, "content": content})
+        if total_chars > 24000:
+            return _err(413, "chat_context_too_large")
+
+        def number(name, default, minimum, maximum):
+            value = payload.get(name, default)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not minimum <= value <= maximum):
+                raise ValueError(name)
+            return value
+
+        body = {
+            "model": "qwen3.8-27b",
+            "messages": clean_messages,
+            "stream": True,
+            "max_tokens": int(number("max_tokens", 1024, 1, 1024)),
+            "temperature": number("temperature", 1.0, 0.0, 2.0),
+            "top_p": number("top_p", 0.95, 0.0, 1.0),
+            "top_k": int(number("top_k", 20, 0, 200)),
+            "min_p": number("min_p", 0.0, 0.0, 1.0),
+        }
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return _err(400, "invalid_chat_request")
+
+    session = request.app["session"]
+    response = None
+    try:
+        async with session.post(
+            LLAMA + "/v1/chat/completions",
+            json=body,
+            timeout=ClientTimeout(total=None, sock_connect=10.0, sock_read=None),
+        ) as upstream:
+            if upstream.status != 200:
+                await upstream.read()
+                return _err(502, "chat_upstream")
+            response = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-store",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+            await response.prepare(request)
+            async for chunk in upstream.content.iter_any():
+                await response.write(chunk)
+            await response.write_eof()
+            return response
+    except asyncio.CancelledError:
+        raise
+    except (ClientError, asyncio.TimeoutError, OSError):
+        if response is not None and response.prepared:
+            return response
+        return _err(502, "chat_unavailable")
+
+
 async def handle_ws(request):
     session = request.app["session"]
     client_id = (request.query.get("clientId") or "anima").strip()[:128]
@@ -563,13 +765,14 @@ def build_app():
     app.router.add_post("/anima/v1/interrupt", handle_interrupt)
     app.router.add_get("/anima/v1/history", handle_history)
     app.router.add_get("/anima/v1/history/{prompt_id}", handle_history_one)
+    app.router.add_post("/anima/v1/chat/completions", handle_chat_completions)
     app.router.add_get("/view", handle_view)
     app.router.add_get("/ws", handle_ws)
     return app
 
 
 async def run(args):
-    global TOKEN, COMFY, COMFY_ROOT
+    global TOKEN, COMFY, COMFY_ROOT, LLAMA, RUNTIME_STATE
     TOKEN = args.token or os.environ.get("ANIMA_TOKEN", "")
     if not TOKEN:
         sys.stderr.write("missing token: pass --token or set ANIMA_TOKEN\n")
@@ -578,6 +781,10 @@ async def run(args):
         COMFY = args.comfy.rstrip("/")
     if args.comfy_root:
         COMFY_ROOT = args.comfy_root
+    if args.llama:
+        LLAMA = args.llama.rstrip("/")
+    if args.runtime_state:
+        RUNTIME_STATE = args.runtime_state
     _probe_device()
 
     app = build_app()
@@ -587,8 +794,8 @@ async def run(args):
     site = web.TCPSite(runner, args.host, args.port)
     await site.start()
     print(
-        "anima-gateway v%s listening on http://%s:%d (comfy=%s)"
-        % (GATEWAY_VERSION, args.host, args.port, COMFY),
+        "anima-gateway v%s listening on http://%s:%d (comfy=%s, llama=%s)"
+        % (GATEWAY_VERSION, args.host, args.port, COMFY, LLAMA),
         flush=True,
     )
     try:
@@ -600,12 +807,14 @@ async def run(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Anima token-auth gateway for ComfyUI")
+    parser = argparse.ArgumentParser(description="Anima token-auth gateway for ComfyUI and llama.cpp")
     parser.add_argument("--token", default="", help="bearer token (or env ANIMA_TOKEN)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--comfy", default="", help="ComfyUI base URL")
     parser.add_argument("--comfy-root", default="", help="ComfyUI install dir")
+    parser.add_argument("--llama", default="", help="llama.cpp base URL")
+    parser.add_argument("--runtime-state", default="", help="deployment runtime state JSON")
     args = parser.parse_args(argv)
     try:
         return asyncio.run(run(args))
